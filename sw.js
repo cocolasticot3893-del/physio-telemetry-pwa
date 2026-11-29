@@ -1,5 +1,5 @@
 /* Service Worker PhysioPulse Telemetry - Network-First App Shell (zero cache API externe) */
-const CACHE_NAME = "physiopulse-v20261124-resilience";
+const CACHE_NAME = "physiopulse-v20261127-help";
 const ASSETS = [
   "./",
   "./index.html",
@@ -8,6 +8,7 @@ const ASSETS = [
   "./intervals_client.js",
   "./physio_engine.js",
   "./gemini_client.js",
+  "./gemini-help-widget.js",
   "./app.js",
   "./manifest.webmanifest",
   "./icon-192.png",

@@ -412,6 +412,13 @@ export function normalizeActivityStreams({ meta = {}, intervals = null, streams 
 
   const dfa_a1 = alignStream(pickFirstStream(streamMap, ["dfa_a1", "alpha1", "dfa_alpha1"]), N);
   const artifacts = alignStream(pickFirstStream(streamMap, ["artifacts", "artifact", "rr_artifacts", "hrv_artifacts"]), N);
+  // Conversion automatique ratio [0..1] -> pourcentage [0..100] si toutes les valeurs positives sont <= 1.0
+  const artMax = maxArray(artifacts);
+  if (artMax !== null && artMax > 0 && artMax <= 1.0) {
+    for (let i = 0; i < N; i += 1) {
+      if (artifacts[i] !== null) artifacts[i] *= 100;
+    }
+  }
   const tcore = alignStream(pickFirstStream(streamMap, ["core_temperature", "ciq_core_temperature", "tcore", "core_temp"]), N);
   const tskin = alignStream(pickFirstStream(streamMap, ["skin_temperature", "ciq_skin_temperature", "tskin", "skin_temp"]), N);
   const hsi = alignStream(pickFirstStream(streamMap, ["heat_strain_index", "hsi"]), N);
@@ -867,15 +874,376 @@ function resolveIntervalIndices(iv, time, N) {
   return eIdx > sIdx ? { start_idx: sIdx, end_idx: eIdx } : null;
 }
 
-function buildIntervalSegments(s, cp) {
+function percentileSorted(sorted, q) {
+  if (sorted.length === 0) return null;
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+/**
+ * Helper générique : extrait des plages continues où `predicate(i)` est vrai,
+ * fusionne les micro-creux (< mergeGapSec) et filtre par durée minimale (minDurSec).
+ */
+function extractContinuousRuns(time, N, predicate, { minDurSec = 45, mergeGapSec = 25 } = {}) {
+  const raw = [];
+  let inRun = false;
+  let start = 0;
+  for (let i = 0; i <= N; i += 1) {
+    const ok = i < N && predicate(i);
+    if (ok && !inRun) {
+      inRun = true;
+      start = i;
+    } else if (!ok && inRun) {
+      inRun = false;
+      raw.push({ start_idx: start, end_idx: i });
+    }
+  }
+  const merged = [];
+  for (const r of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && time[r.start_idx] - time[prev.end_idx - 1] <= mergeGapSec) {
+      prev.end_idx = r.end_idx;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged.filter((r) => time[r.end_idx - 1] - time[r.start_idx] + 1 >= minDurSec);
+}
+
+/**
+ * Détection adaptative des efforts de puissance : seuil dérivé de la distribution réelle,
+ * lissage 15 s anti-bruit, hystérésis, fusion des creux <= 30 s, et recalage propre des bornes.
+ */
+function detectEffortRuns(s, cp, opts = {}) {
+  const { time, watts, N } = s;
+  const minWorkSec = opts.minWorkSec ?? 45;
+  const mergeGapSec = opts.mergeGapSec ?? 30;
+  const p15 = causalRollingMean(watts, time, 15, { minSamples: 1, requireGapReset: true });
+  const p5 = causalRollingMean(watts, time, 5, { minSamples: 1, requireGapReset: true });
+
+  const active = [];
+  for (let i = 0; i < N; i += 1) if (isFiniteNum(p15[i]) && p15[i] > 50) active.push(p15[i]);
+  if (active.length < minWorkSec) return [];
+  active.sort((a, b) => a - b);
+  const low = percentileSorted(active, 0.3);
+  const high = percentileSorted(active, 0.95);
+  // Pas de contraste net entre effort et récupération : aucune structure par intervalles de puissance
+  if (high - low < 0.25 * cp) return [];
+  const enterThr = Math.min(0.92 * cp, Math.max(0.58 * cp, (low + high) / 2));
+  const exitThr = 0.84 * enterThr;
+
+  const lag = 7;
+  const raw = [];
+  let inRun = false;
+  let start = 0;
+  for (let i = 0; i <= N; i += 1) {
+    const v = i < N ? p15[i] : null;
+    if (!inRun && v !== null && v >= enterThr) {
+      inRun = true;
+      start = i;
+    } else if (inRun && (v === null || v < exitThr)) {
+      inRun = false;
+      raw.push({ start_idx: start, end_idx: i });
+    }
+  }
+
+  // Fusion des creux courts (<= mergeGapSec) pour éviter de couper un intervalle sur un virage/épingle
+  const merged = [];
+  for (const r of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && time[r.start_idx] - time[prev.end_idx - 1] <= mergeGapSec) prev.end_idx = r.end_idx;
+    else merged.push({ ...r });
+  }
+
+  // Recalage des bornes sur p5 (évite le bruit 1 Hz et le décalage causal)
+  const out = [];
+  for (const r of merged) {
+    const seg = [];
+    for (let i = r.start_idx; i < r.end_idx; i += 1) if (isFiniteNum(watts[i])) seg.push(watts[i]);
+    const med = medianArray(seg);
+    if (med === null || med < enterThr * 0.95) continue;
+    let a = Math.max(0, r.start_idx - lag);
+    while (a < r.end_idx && !(isFiniteNum(p5[a]) && p5[a] >= 0.85 * med)) a += 1;
+    let b = Math.max(a + 1, r.end_idx - lag);
+    while (b > a + 1 && !(isFiniteNum(p5[b - 1]) && p5[b - 1] >= 0.75 * med)) b -= 1;
+    const dur = time[b - 1] - time[a] + 1;
+    // Autorise les efforts anaérobies courts (>= 20 s si >= 115 % CP), sinon minWorkSec
+    const requiredDur = med >= 1.15 * cp ? Math.min(20, minWorkSec) : minWorkSec;
+    if (dur >= requiredDur) out.push({ start_idx: a, end_idx: b, tags: [] });
+  }
+  return out;
+}
+
+/**
+ * Détecte les blocs remarquables spécifiques : Force/Couple, Survélocité, Heat Training,
+ * Travail respiratoire, et Sprints remarquables par rapport aux capacités (CP / Pmax).
+ */
+function detectSpecializedRuns(s, cp, options = {}) {
+  const { time, watts, cadence, torque, ve, rf, tcore, hsi, N, meta } = s;
+  if (N === 0) return [];
+
+  const p3 = causalRollingMean(watts, time, 3, { minSamples: 1, requireGapReset: true });
+  const p10 = causalRollingMean(watts, time, 10, { minSamples: 1, requireGapReset: true });
+  const cad10 = causalRollingMean(cadence, time, 10, { minSamples: 1, requireGapReset: true });
+  const ve15 = causalRollingMean(ve, time, 15, { minSamples: 1, requireGapReset: true });
+  const rf15 = causalRollingMean(rf, time, 15, { minSamples: 1, requireGapReset: true });
+
+  // Couple instantané (direct ou dérivé de P et cadence)
+  const trqInst = new Array(N).fill(null);
+  const trqValid = [];
+  for (let i = 0; i < N; i += 1) {
+    let tVal = isFiniteNum(torque[i]) ? torque[i] : null;
+    if (tVal === null && isFiniteNum(watts[i]) && watts[i] > 0 && isFiniteNum(cadence[i]) && cadence[i] > 20) {
+      tVal = watts[i] / ((2 * Math.PI * cadence[i]) / 60);
+    }
+    trqInst[i] = tVal;
+    if (tVal !== null && tVal > 5) trqValid.push(tVal);
+  }
+  const trq10 = causalRollingMean(trqInst, time, 10, { minSamples: 1, requireGapReset: true });
+  trqValid.sort((a, b) => a - b);
+  const trqP85 = trqValid.length >= 30 ? percentileSorted(trqValid, 0.85) : 38;
+  const forceTorqueThr = Math.max(36, Math.min(50, trqP85));
+
+  const special = [];
+
+  // 0) Sprints remarquables : p3 >= max(1.8 * CP, 65 % Pmax) pendant 5..30 s avec pic >= 2.0 * CP
+  const pMaxCap = positiveFinite(options?.pMax) ?? positiveFinite(meta?.icu_pm_p_max);
+  const sprintEnterThr = pMaxCap ? Math.max(1.8 * cp, 0.65 * pMaxCap) : 1.8 * cp;
+  const sprintPeakThr = pMaxCap ? Math.max(2.0 * cp, 0.72 * pMaxCap) : 2.0 * cp;
+  const sprintRuns = extractContinuousRuns(
+    time,
+    N,
+    (i) => isFiniteNum(p3[i]) && p3[i] >= sprintEnterThr,
+    { minDurSec: 5, mergeGapSec: 5 }
+  );
+  for (const r of sprintRuns) {
+    const dur = time[r.end_idx - 1] - time[r.start_idx] + 1;
+    if (dur > 30) continue;
+    let peak = 0;
+    for (let i = r.start_idx; i < r.end_idx; i += 1) {
+      if (isFiniteNum(watts[i]) && watts[i] > peak) peak = watts[i];
+    }
+    if (peak >= sprintPeakThr) {
+      special.push({ ...r, tag: "Sprint" });
+    }
+  }
+
+  // 1) Force / Couple : basse cadence (<= 68 rpm) + couple élevé + puissance soutenue (>= 50 % CP)
+  const forceRuns = extractContinuousRuns(
+    time,
+    N,
+    (i) =>
+      isFiniteNum(cad10[i]) &&
+      cad10[i] >= 30 &&
+      cad10[i] <= 68 &&
+      isFiniteNum(trq10[i]) &&
+      trq10[i] >= forceTorqueThr &&
+      isFiniteNum(p10[i]) &&
+      p10[i] >= 0.5 * cp,
+    { minDurSec: 45, mergeGapSec: 20 }
+  );
+  for (const r of forceRuns) special.push({ ...r, tag: "Force" });
+
+  // 2) Survélocité : cadence >= 105 rpm active (>= 80 W) sur >= 25 s
+  const cadRuns = extractContinuousRuns(
+    time,
+    N,
+    (i) => isFiniteNum(cad10[i]) && cad10[i] >= 105 && isFiniteNum(p10[i]) && p10[i] >= 80,
+    { minDurSec: 25, mergeGapSec: 15 }
+  );
+  for (const r of cadRuns) special.push({ ...r, tag: "Survélocité" });
+
+  // 3) Heat Training : Tcore >= 38.5 °C (ou HSI >= 3.0) en effort actif (>= 60 W) sur >= 3 min
+  const heatRuns = extractContinuousRuns(
+    time,
+    N,
+    (i) =>
+      ((isFiniteNum(tcore[i]) && tcore[i] >= 38.5) || (isFiniteNum(hsi[i]) && hsi[i] >= 3.0)) &&
+      isFiniteNum(p10[i]) &&
+      p10[i] >= 60,
+    { minDurSec: 180, mergeGapSec: 60 }
+  );
+  for (const r of heatRuns) special.push({ ...r, tag: "Heat" });
+
+  // 4) Travail respiratoire : charge ventilatoire haute (VE >= 105 L/m ou Rf >= 45 bpm) ou hypoventilation contrôlée
+  const respHighRuns = extractContinuousRuns(
+    time,
+    N,
+    (i) =>
+      ((isFiniteNum(ve15[i]) && ve15[i] >= 105) || (isFiniteNum(rf15[i]) && rf15[i] >= 45)) &&
+      isFiniteNum(p10[i]) &&
+      p10[i] >= 80,
+    { minDurSec: 60, mergeGapSec: 25 }
+  );
+  for (const r of respHighRuns) special.push({ ...r, tag: "Resp." });
+
+  const respLowRuns = extractContinuousRuns(
+    time,
+    N,
+    (i) => isFiniteNum(rf15[i]) && rf15[i] > 0 && rf15[i] <= 18 && isFiniteNum(p10[i]) && p10[i] >= 0.55 * cp,
+    { minDurSec: 60, mergeGapSec: 20 }
+  );
+  for (const r of respLowRuns) special.push({ ...r, tag: "Hypovent." });
+
+  return special;
+}
+
+function overlapRatio(a, b) {
+  const inter = Math.max(0, Math.min(a.end_idx, b.end_idx) - Math.max(a.start_idx, b.start_idx));
+  const minLen = Math.min(a.end_idx - a.start_idx, b.end_idx - b.start_idx);
+  return minLen > 0 ? inter / minLen : 0;
+}
+
+function computeSprintMetrics(s, startIdx, endIdx, cp, wPrime, pMaxCap) {
+  const { time, watts, cadence, torque } = s;
+  const subW = watts.slice(startIdx, endIdx);
+  const subT = time.slice(startIdx, endIdx);
+  const p5 = causalRollingMean(subW, subT, 5, { minSamples: Math.min(5, subW.length), requireGapReset: true });
+  const p_5s_w = maxArray(p5);
+  const p_max_w = maxArray(subW);
+
+  let wPrimeCostJ = 0;
+  let cadMax = null;
+  let trqMax = null;
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const dt = i === startIdx ? 1 : Math.min(5, Math.max(0, time[i] - time[i - 1]));
+    if (isFiniteNum(watts[i]) && watts[i] > cp) {
+      wPrimeCostJ += (watts[i] - cp) * dt;
+    }
+    if (isFiniteNum(cadence[i]) && cadence[i] > 0 && (cadMax === null || cadence[i] > cadMax)) {
+      cadMax = cadence[i];
+    }
+    let tVal = isFiniteNum(torque[i]) ? torque[i] : null;
+    if (tVal === null && isFiniteNum(watts[i]) && watts[i] > 0 && isFiniteNum(cadence[i]) && cadence[i] > 20) {
+      tVal = watts[i] / ((2 * Math.PI * cadence[i]) / 60);
+    }
+    if (tVal !== null && (trqMax === null || tVal > trqMax)) trqMax = tVal;
+  }
+
+  return {
+    p_max_w,
+    p_5s_w,
+    pct_cp_peak: p_max_w !== null && cp > 0 ? (p_max_w / cp) * 100 : null,
+    pct_pmax_cap: p_max_w !== null && pMaxCap ? (p_max_w / pMaxCap) * 100 : null,
+    w_prime_cost_kj: wPrimeCostJ / 1000,
+    w_prime_cost_pct: wPrime > 0 ? (wPrimeCostJ / wPrime) * 100 : null,
+    cadence_max_rpm: cadMax,
+    torque_max_nm: trqMax
+  };
+}
+
+function classifyWorkLabel(seg, cp, baseLabel, tags = []) {
+  const uniqueTags = [...new Set(tags)];
+  const ratioCp = isFiniteNum(seg.p_avg_w) && cp > 0 ? seg.p_avg_w / cp : null;
+
+  // Libellé enrichi spécifique pour les sprints remarquables
+  if (uniqueTags.includes("Sprint") && seg.sprint_metrics) {
+    const sm = seg.sprint_metrics;
+    const peakStr = isFiniteNum(sm.p_max_w) ? `${Math.round(sm.p_max_w)} W` : "";
+    const capStr = isFiniteNum(sm.pct_pmax_cap)
+      ? `${Math.round(sm.pct_pmax_cap)}% Pmax`
+      : isFiniteNum(sm.pct_cp_peak)
+        ? `${Math.round(sm.pct_cp_peak)}% CP`
+        : "";
+    const detail = [peakStr, capStr].filter(Boolean).join(" · ");
+    return detail ? `${baseLabel} · Sprint (${detail})` : `${baseLabel} · Sprint`;
+  }
+
+  // Qualification de l'intensité si aucun tag spécifique ne domine déjà
+  let zoneTag = null;
+  if (ratioCp !== null) {
+    if (ratioCp >= 1.15) zoneTag = "Anaérobie";
+    else if (ratioCp >= 1.0) zoneTag = "VO2max";
+    else if (ratioCp >= 0.85) zoneTag = "Seuil";
+    else if (ratioCp >= 0.72) zoneTag = "Tempo";
+  }
+
+  // Enrichit automatiquement si les métriques moyennes du bloc sont remarquables
+  if (isFiniteNum(seg.cadence_rpm) && seg.cadence_rpm <= 68 && isFiniteNum(seg.torque_nm) && seg.torque_nm >= 36) {
+    if (!uniqueTags.includes("Force")) uniqueTags.push("Force");
+  }
+  if (isFiniteNum(seg.cadence_rpm) && seg.cadence_rpm >= 105) {
+    if (!uniqueTags.includes("Survélocité")) uniqueTags.push("Survélocité");
+  }
+  if (isFiniteNum(seg.tcore_end) && seg.tcore_end >= 38.5 && seg.duration_s >= 180) {
+    if (!uniqueTags.includes("Heat")) uniqueTags.push("Heat");
+  }
+
+  const allTags = uniqueTags.length > 0 ? uniqueTags : zoneTag ? [zoneTag] : [];
+  if (allTags.length === 0) return baseLabel;
+  return `${baseLabel} · ${allTags.join(" + ")}`;
+}
+
+function buildIntervalSegments(s, cp, options = {}) {
   const { time, watts, N } = s;
   if (N === 0) return { segments: [], segmentation_source: "none" };
 
   const rawDefs = [];
   let source = "auto_p15s";
+  // Mode : "auto" (défaut, détection propre adaptative + blocs spécifiques), "icu" (Intervals.icu), "legacy"
+  const mode = options?.intervalMode ?? "auto";
+  const wPrime = positiveFinite(options?.wPrime) ?? positiveFinite(options?.w_prime) ?? positiveFinite(s.meta?.icu_pm_w_prime) ?? 25000;
+  const pMaxCap = positiveFinite(options?.pMax) ?? positiveFinite(s.meta?.icu_pm_p_max);
 
-  // 1) Priorité aux intervalles structurés icu_intervals
-  const icuIntervals = Array.isArray(s.intervals) ? s.intervals : [];
+  if (mode === "auto") {
+    const powerRuns = detectEffortRuns(s, cp, options);
+    const specialRuns = detectSpecializedRuns(s, cp, options);
+
+    // Fusionne les blocs spécifiques : s'ils chevauchent (>= 50 %) un bloc de puissance, on ajoute le tag ; sinon on ajoute le bloc
+    const combined = powerRuns.map((r) => ({ ...r, tags: [...(r.tags || [])] }));
+    for (const sp of specialRuns) {
+      const match = combined.find((c) => overlapRatio(c, sp) >= 0.5);
+      if (match) {
+        if (!match.tags.includes(sp.tag)) match.tags.push(sp.tag);
+      } else {
+        combined.push({ start_idx: sp.start_idx, end_idx: sp.end_idx, tags: [sp.tag] });
+      }
+    }
+
+    if (combined.length > 0) {
+      combined.sort((a, b) => a.start_idx - b.start_idx);
+      for (let k = 0; k < combined.length; k += 1) {
+        rawDefs.push({
+          id: `work_${k + 1}`,
+          label: `Int ${k + 1}`,
+          kind: "work",
+          tags: combined[k].tags,
+          start_idx: combined[k].start_idx,
+          end_idx: combined[k].end_idx
+        });
+        if (k < combined.length - 1 && combined[k + 1].start_idx > combined[k].end_idx) {
+          rawDefs.push({
+            id: `trans_${k + 1}`,
+            label: `Trans ${k + 1}`,
+            kind: "transition",
+            start_idx: combined[k].end_idx,
+            end_idx: combined[k + 1].start_idx
+          });
+        }
+      }
+      const segmentsAuto = [];
+      for (const def of rawDefs) {
+        const seg = computeSegmentMetrics(s, def.start_idx, def.end_idx, def);
+        if (seg) {
+          if (def.kind === "work") {
+            seg.tags = def.tags || [];
+            if (seg.tags.includes("Sprint")) {
+              seg.sprint_metrics = computeSprintMetrics(s, def.start_idx, def.end_idx, cp, wPrime, pMaxCap);
+            }
+            seg.label = classifyWorkLabel(seg, cp, def.label, seg.tags);
+          }
+          segmentsAuto.push(seg);
+        }
+      }
+      return { segments: segmentsAuto, segmentation_source: "auto_adaptive" };
+    }
+    // Aucun contraste ni bloc remarquable détecté : repli sur Intervals.icu puis sur l'ancienne méthode
+  }
+
+  // 1) Intervalles structurés icu_intervals (mode "icu" ou repli)
+  const icuIntervals = mode === "legacy" ? [] : Array.isArray(s.intervals) ? s.intervals : [];
   const parsedWork = [];
   const parsedRec = [];
 
@@ -1301,7 +1669,7 @@ function detectIncidentsAndTachypnea(s, cp, p60s) {
  * Localisation des seuils SV1 / SV2 (Normothermie vs Hyperthermie)
  * ========================================================================== */
 
-function computeThresholdBand(s, indices, a1Min, a1Max) {
+function computeThresholdBand(s, indices, a1Min, a1Max, wattsSmooth = null) {
   const { watts, heartrate, ve, rf, vt_l, dfa_a1 } = s;
   const wArr = [];
   const hrArr = [];
@@ -1311,7 +1679,8 @@ function computeThresholdBand(s, indices, a1Min, a1Max) {
   for (const i of indices) {
     const a1 = dfa_a1[i];
     if (a1 < a1Min || a1 > a1Max) continue;
-    if (isFiniteNum(watts[i])) wArr.push(watts[i]);
+    const wVal = wattsSmooth && isFiniteNum(wattsSmooth[i]) ? wattsSmooth[i] : watts[i];
+    if (isFiniteNum(wVal)) wArr.push(wVal);
     if (isFiniteNum(heartrate[i]) && heartrate[i] > 0) hrArr.push(heartrate[i]);
     if (isFiniteNum(ve[i]) && ve[i] > 0) veArr.push(ve[i]);
     if (isFiniteNum(rf[i]) && rf[i] > 0 && isFiniteNum(vt_l[i]) && vt_l[i] > 0) {
@@ -1329,14 +1698,17 @@ function computeThresholdBand(s, indices, a1Min, a1Max) {
 }
 
 function computeThresholds(s) {
-  const { watts, dfa_a1, artifacts, tcore, N } = s;
+  const { watts, time, dfa_a1, artifacts, tcore, N } = s;
+  // Lissage causal 60 s de la puissance pour compenser l'inertie cinétique du DFA alpha1
+  const wattsSmooth = causalRollingMean(watts, time, 60, { minSamples: 15, requireGapReset: true });
   const normoIdx = [];
   const hyperIdx = [];
   const allActiveIdx = [];
 
   for (let i = 0; i < N; i += 1) {
     const clean = artifacts[i] === null || artifacts[i] < 5.0;
-    if (!isFiniteNum(watts[i]) || watts[i] <= 80 || !isFiniteNum(dfa_a1[i]) || dfa_a1[i] <= 0 || !clean) {
+    const wRef = isFiniteNum(wattsSmooth[i]) ? wattsSmooth[i] : watts[i];
+    if (!isFiniteNum(wRef) || wRef <= 80 || !isFiniteNum(dfa_a1[i]) || dfa_a1[i] <= 0 || dfa_a1[i] > 1.5 || !clean) {
       continue;
     }
     allActiveIdx.push(i);
@@ -1349,22 +1721,22 @@ function computeThresholds(s) {
   const normothermic = {
     tcore_range: "< 37.8 °C",
     sample_count: normoIdx.length,
-    sv1: computeThresholdBand(s, normoIdx, 0.7, 0.8),
-    sv2: computeThresholdBand(s, normoIdx, 0.45, 0.55)
+    sv1: computeThresholdBand(s, normoIdx, 0.7, 0.8, wattsSmooth),
+    sv2: computeThresholdBand(s, normoIdx, 0.45, 0.55, wattsSmooth)
   };
 
   const hyperthermic = {
     tcore_range: "> 38.1 °C",
     sample_count: hyperIdx.length,
-    sv1: computeThresholdBand(s, hyperIdx, 0.7, 0.8),
-    sv2: computeThresholdBand(s, hyperIdx, 0.45, 0.55)
+    sv1: computeThresholdBand(s, hyperIdx, 0.7, 0.8, wattsSmooth),
+    sv2: computeThresholdBand(s, hyperIdx, 0.45, 0.55, wattsSmooth)
   };
 
   const overall = {
     tcore_range: "Toutes T_core",
     sample_count: allActiveIdx.length,
-    sv1: computeThresholdBand(s, allActiveIdx, 0.7, 0.8),
-    sv2: computeThresholdBand(s, allActiveIdx, 0.45, 0.55)
+    sv1: computeThresholdBand(s, allActiveIdx, 0.7, 0.8, wattsSmooth),
+    sv2: computeThresholdBand(s, allActiveIdx, 0.45, 0.55, wattsSmooth)
   };
 
   const sv1BiasW =
@@ -1889,7 +2261,7 @@ export function analyzeActivity(rawActivity, options = {}) {
   };
 
   // --- Intervalles, Séries, Incidents, Seuils & Analyse Croisée ---
-  const { segments, segmentation_source } = buildIntervalSegments(s, cp);
+  const { segments, segmentation_source } = buildIntervalSegments(s, cp, options);
   const series = groupSeriesAndComputeDrift(s, segments);
   const incidents = detectIncidentsAndTachypnea(s, cp, p60s);
   const thresholds = computeThresholds(s);

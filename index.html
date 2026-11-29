@@ -318,5 +318,98 @@
   </button>
 
   <script type="module" src="./app.js"></script>
+  <script defer src="./gemini-help-widget.js"></script>
+  <script>
+    (function () {
+      function initHelpWidget() {
+        if (!window.GeminiHelpWidget) return;
+        window.GeminiHelpWidget.init({
+          appName: "PhysioPulse Telemetry",
+          appSubtitle: "Analyse 1 Hz · Intervals.icu & Synthèse Gemini",
+          mode: "client",
+          manual: {
+            summary: "PWA d'analyse physiologique 1 Hz reliant Intervals.icu, un moteur mathématique local (dérives, SV1/SV2, DFA α1, Tcore) et Google Gemini.",
+            sections: [
+              {
+                icon: "⚙️",
+                title: "Démarrage & Coffre-Fort",
+                items: [
+                  "Ouvrir ⚙️ pour renseigner INTERVALS_ATHLETE_ID, INTERVALS_API_KEY, GEMINI_API_KEY, CP (W) et W' (J).",
+                  "Sauvegarde locale dans GLOBAL_ATHLETE_VAULT_V1 avec Export/Import JSON et sélection auto de LLM_MODEL.",
+                  "Importer un fichier CSV 1 Hz local dans le coffre-fort pour analyser une séance hors-ligne."
+                ]
+              },
+              {
+                icon: "⚡",
+                title: "Analyse 1-Click & Rapport",
+                items: [
+                  "Laisser la date vide (dernière séance) ou choisir une date, puis cliquer sur ⚡ Analyser ma journée.",
+                  "Onglets multi-séances et carte Journée Consolidée quand plusieurs activités sont présentes.",
+                  "Verdict Exécutif : Points Forts, Points de Rupture, Axes Prioritaires (24–48 h) et Wellness Matinal."
+                ]
+              },
+              {
+                icon: "📐",
+                title: "Maths Essentielles & Chats",
+                items: [
+                  "Accordéon 3 volets : Intervalles & Dérives (1 → N, EF, VE, DFA α1, Tcore), Seuils SV1/SV2 (Normo vs Hyperthermie), Anomalies.",
+                  "Le chat #chat-section reste dédié au suivi chiffré de la séance ; le widget ? Aide / ✨ Gemini offre le manuel et l'aide globale."
+                ]
+              }
+            ],
+            quickQuestions: [
+              "Comment configurer le coffre-fort et analyser hors-ligne ?",
+              "Comment lire les dérives intra-série 1 → N et SV1/SV2 ?",
+              "Quelle différence entre le chat de séance et l'assistant ? Aide ?"
+            ]
+          },
+          quickActions: [
+            "Résume le bilan actuel et les points de rupture",
+            "Explique la dérive cardiaque / ventilatoire sur cette séance",
+            "Que vérifier avant la prochaine séance d'intensité ?"
+          ],
+          systemPrompt: "Tu es l'assistant technique et physiologique de PhysioPulse Telemetry. Aide l'utilisateur à utiliser l'interface (Coffre-fort GLOBAL_ATHLETE_VAULT_V1, Analyse 1-Click, import CSV 1 Hz, tableaux de dérives 1->N, seuils SV1/SV2, DFA alpha1, Tcore, chat de séance #chat-section) et à interpréter les métriques visibles avec rigueur.",
+          getContext: function () {
+            var lines = [];
+            var textOf = function (id) {
+              var el = document.getElementById(id);
+              return el ? el.textContent.replace(/\s+/g, " ").trim() : "";
+            };
+            var dateInput = document.getElementById("input-target-date");
+            if (dateInput && dateInput.value) lines.push("Date cible: " + dateInput.value);
+            try {
+              var rawVault = localStorage.getItem("GLOBAL_ATHLETE_VAULT_V1");
+              if (rawVault) {
+                var v = JSON.parse(rawVault);
+                if (v.CP) lines.push("CP: " + v.CP + " W");
+                if (v.W_PRIME) lines.push("W': " + v.W_PRIME + " J");
+                if (v.LLM_MODEL) lines.push("LLM_MODEL: " + v.LLM_MODEL);
+              }
+            } catch (_e) {}
+            var reportRoot = document.getElementById("report-root");
+            if (reportRoot && !reportRoot.hidden) {
+              if (textOf("report-meta-badge")) lines.push("Séance: " + textOf("report-meta-badge"));
+              if (textOf("verdict-badge") || textOf("verdict-title")) {
+                lines.push("Verdict: " + textOf("verdict-badge") + " - " + textOf("verdict-title"));
+              }
+              if (textOf("verdict-summary")) lines.push("Synthèse: " + textOf("verdict-summary"));
+              if (textOf("kpi-grid")) lines.push("KPI: " + textOf("kpi-grid").slice(0, 500));
+              if (textOf("wellness-grid")) lines.push("Wellness: " + textOf("wellness-grid").slice(0, 300));
+            } else {
+              lines.push("État: Aucun rapport affiché actuellement.");
+            }
+            return lines.join("\n");
+          }
+        });
+      }
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", initHelpWidget, { once: true });
+      } else if (window.GeminiHelpWidget) {
+        initHelpWidget();
+      } else {
+        window.addEventListener("load", initHelpWidget, { once: true });
+      }
+    })();
+  </script>
 </body>
 </html>
