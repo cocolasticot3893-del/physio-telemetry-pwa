@@ -123,6 +123,11 @@
           <input type="number" id="vault-w-prime" name="W_PRIME" value="25000" min="5000" max="55000" step="500">
         </label>
 
+        <label class="field">
+          <span class="field-label">Proxy Intervals.icu (optionnel, vide = direct)</span>
+          <input type="url" id="debrief-proxy-url" name="INTERVALS_PROXY_URL" placeholder="https://mon-proxy.workers.dev" autocomplete="off" spellcheck="false">
+        </label>
+
         <div class="auto-analyze-row">
           <input type="checkbox" id="auto-analyze-startup" class="auto-analyze-check">
           <label for="auto-analyze-startup" class="auto-analyze-label">&#9889; Lancer l'analyse 1-Click automatiquement a l'ouverture</label>
@@ -152,6 +157,11 @@
           <span>Analyser ma journee (1-Click)</span>
         </button>
 
+        <button type="button" id="btn-open-debrief" class="btn btn-secondary btn-debrief-launch">
+          <span aria-hidden="true">&#127908;</span>
+          <span>Debrief Post-Sortie</span>
+        </button>
+
         <label class="field date-field">
           <span class="field-label">Date (vide = derniere)</span>
           <input type="date" id="input-target-date" name="date" autocomplete="off">
@@ -174,6 +184,87 @@
       </ol>
 
       <div id="status-alert" class="alert-banner" role="alert" hidden></div>
+    </section>
+
+    <section id="debrief-section" class="card debrief-section" aria-labelledby="debrief-heading" hidden>
+      <div class="debrief-header">
+        <div>
+          <h2 id="debrief-heading" class="part-title">Debrief Post-Sortie</h2>
+          <p class="debrief-subtitle">Vocal multimodal (<code>gemini-3.8-flash</code>) &bull; Offline-first &bull; Intervals.icu</p>
+        </div>
+        <div class="debrief-header-actions">
+          <button type="button" id="btn-debrief-export-jsonl" class="btn btn-outline btn-xs" title="Exporter toute l'archive IndexedDB en JSONL">Export .jsonl</button>
+          <button type="button" id="btn-debrief-close" class="btn btn-outline btn-xs">Fermer</button>
+        </div>
+      </div>
+
+      <div id="debrief-pending-bar" class="debrief-pending-bar" hidden>
+        <span id="debrief-pending-count"></span>
+        <button type="button" id="btn-debrief-sync-pending" class="btn btn-secondary btn-xs">Synchroniser les debriefs en attente</button>
+      </div>
+
+      <div id="debrief-alert" class="alert-banner" role="alert" hidden></div>
+
+      <div id="debrief-step-1" class="debrief-step">
+        <div class="debrief-activity-box">
+          <select id="debrief-activity-select" class="debrief-select" aria-label="Choisir la seance cible" hidden></select>
+          <div id="debrief-activity-summary" class="debrief-activity-summary"></div>
+        </div>
+
+        <div class="debrief-rec-panel">
+          <button type="button" id="btn-debrief-rec" class="btn btn-primary debrief-rec-btn">
+            <span aria-hidden="true">&#127908;</span>
+            <span>Enregistrer le vocal</span>
+          </button>
+          <div class="debrief-rec-meta">
+            <span id="debrief-rec-timer" class="debrief-timer">00:00 / 03:00</span>
+            <span id="debrief-audio-status" class="debrief-audio-status">Pret (opus/webm/mp4, max 3 min)</span>
+          </div>
+        </div>
+
+        <label class="field">
+          <span class="field-label">Texte libre / dictee Gboard (seul ou en complement)</span>
+          <textarea id="debrief-free-text" class="debrief-textarea" rows="3" placeholder="Ex: 2h tempo chaleur 30C, 80g/h glucides, RAS digestif, legere gene genou gauche..."></textarea>
+        </label>
+
+        <div class="debrief-step1-actions">
+          <button type="button" id="btn-debrief-analyze" class="btn btn-primary debrief-touch-btn">Analyser (Gemini 3.8 Flash)</button>
+          <button type="button" id="btn-debrief-save-pending" class="btn btn-outline debrief-touch-btn">Mettre en attente (.fit)</button>
+        </div>
+      </div>
+
+      <div id="debrief-step-2" class="debrief-step" hidden>
+        <label class="field">
+          <span class="field-label">Transcription nettoyee (editable)</span>
+          <textarea id="debrief-transcript-edit" class="debrief-textarea" rows="3"></textarea>
+        </label>
+
+        <div class="debrief-block">
+          <h3 class="debrief-block-title">Tronc fixe (1-tap)</h3>
+          <div id="debrief-fixed-fields" class="debrief-fixed-grid"></div>
+        </div>
+
+        <div class="debrief-block">
+          <h3 class="debrief-block-title">Tags controles</h3>
+          <div id="debrief-tags-grid" class="debrief-chips-row"></div>
+        </div>
+
+        <div class="debrief-block">
+          <h3 class="debrief-block-title">Questions adaptatives (angles morts)</h3>
+          <div id="debrief-questions-list" class="debrief-questions-list"></div>
+        </div>
+
+        <label class="debrief-toggle-row">
+          <input type="checkbox" id="debrief-include-custom-fields" checked>
+          <span>Inclure Custom Activity Fields dans le PUT (fallback auto si HTTP 400)</span>
+        </label>
+
+        <div class="debrief-step2-actions">
+          <button type="button" id="btn-debrief-save" class="btn btn-primary debrief-touch-btn">Enregistrer sur Intervals.icu</button>
+          <button type="button" id="btn-debrief-copy-block" class="btn btn-secondary debrief-touch-btn" hidden>Copier le bloc description</button>
+          <button type="button" id="btn-debrief-back" class="btn btn-outline debrief-touch-btn">Retour Etape 1</button>
+        </div>
+      </div>
     </section>
 
     <nav id="session-tabs-bar" class="session-tabs" aria-label="Seances du jour" hidden>
@@ -318,6 +409,7 @@
   </button>
 
   <script type="module" src="./app.js"></script>
+  <script type="module" src="./debrief-ui.js"></script>
   <script defer src="./gemini-help-widget.js"></script>
   <script>
     (function () {
