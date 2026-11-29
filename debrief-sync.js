@@ -1,16 +1,15 @@
 /**
  * Synchronisation hybride Intervals.icu pour le module Post-Sortie PhysioPulse.
- * - Lecture activite cible (latest ou activity_id)
- * - Construction idempotente du bloc description ---PHYSIOPLUS_DEBIEF_V1---
- * - PUT /api/v1/activity/{id} avec Basic Auth, fusion tags, Custom Fields optionnels + fallback 400
- * - Support optionnel intervalsProxyUrl + diagnostics CORS / 401 / 403 / 400 / offline
+ * - Zero redondance : icu_rpe natif (rpe_session retire des Custom Activity Fields)
+ * - Fast-Track RAS : PUT leger (icu_rpe, feel, description) sans Custom Fields
+ * - Fusion idempotente du bloc ---PHYSIOPLUS_DEBIEF_V1--- sur PUT successifs
+ * - Fallback auto sans Custom Fields sur HTTP 400
  */
 
 export const DEBRIEF_BLOCK_START = "---PHYSIOPLUS_DEBIEF_V1---";
 export const DEBRIEF_BLOCK_END = "---END_PHYSIOPLUS_DEBIEF_V1---";
 
 export const CUSTOM_ACTIVITY_FIELDS = Object.freeze([
-  "rpe_session",
   "thermal_sens",
   "thermal_comf",
   "gi_comfort",
@@ -20,7 +19,7 @@ export const CUSTOM_ACTIVITY_FIELDS = Object.freeze([
 ]);
 
 const DEFAULT_INTERVALS_API_BASE = "https://intervals.icu/api/v1";
-const RECENT_ACTIVITY_WINDOW_MS = 6 * 60 * 60 * 1000; // 6 heures
+const RECENT_ACTIVITY_WINDOW_MS = 6 * 60 * 60 * 1000;
 
 export function resolveIntervalsBaseUrl(proxyUrl = "") {
   const clean = String(proxyUrl || "").trim().replace(/\/+$/, "");
@@ -33,19 +32,20 @@ export function buildBasicAuthHeader(apiKey) {
   if (!cleanKey) {
     throw new Error("Cle API Intervals.icu manquante dans le coffre-fort.");
   }
-  const encoded = typeof btoa === "function"
-    ? btoa(`API_KEY:${cleanKey}`)
-    : Buffer.from(`API_KEY:${cleanKey}`, "utf8").toString("base64");
+  const encoded =
+    typeof btoa === "function"
+      ? btoa(`API_KEY:${cleanKey}`)
+      : Buffer.from(`API_KEY:${cleanKey}`, "utf8").toString("base64");
   return `Basic ${encoded}`;
 }
 
-/**
- * Fusionne et deduplique les tags existants avec les nouveaux tags du debrief.
- */
 export function mergeDeduplicatedTags(existingTags = [], newTags = []) {
   const seen = new Set();
   const result = [];
-  for (const raw of [...(Array.isArray(existingTags) ? existingTags : []), ...(Array.isArray(newTags) ? newTags : [])]) {
+  for (const raw of [
+    ...(Array.isArray(existingTags) ? existingTags : []),
+    ...(Array.isArray(newTags) ? newTags : [])
+  ]) {
     const clean = String(raw || "").trim();
     if (!clean) continue;
     const key = clean.toLowerCase();
@@ -57,34 +57,54 @@ export function mergeDeduplicatedTags(existingTags = [], newTags = []) {
   return result;
 }
 
+function getCleanFixedValues(rawFixed = {}) {
+  const out = {};
+  const rpe = rawFixed.icu_rpe ?? rawFixed.rpe_session;
+  if (rpe !== null && rpe !== undefined && rpe !== "" && Number.isFinite(Number(rpe))) {
+    out.icu_rpe = Number(rpe);
+  }
+  const keys = ["feel", ...CUSTOM_ACTIVITY_FIELDS];
+  for (const key of keys) {
+    const val = rawFixed[key];
+    if (val !== null && val !== undefined && val !== "" && Number.isFinite(Number(val))) {
+      out[key] = Number(val);
+    }
+  }
+  return out;
+}
+
 /**
- * Construit le resume humain lisible + le bloc JSON compact delimite.
+ * Construit le resume humain compact + le bloc JSON delimite.
  */
 export function formatDebriefBlock(debriefData) {
-  const fixed = debriefData?.fixed || {};
+  const fixed = getCleanFixedValues(debriefData?.fixed || {});
+  const mode = debriefData?.mode || "vocal_auto";
   const tags = Array.isArray(debriefData?.tags) ? debriefData.tags : [];
   const adaptiveQa = Array.isArray(debriefData?.adaptive_qa) ? debriefData.adaptive_qa : [];
 
   const summaryParts = [];
-  if (fixed.rpe_session !== null && fixed.rpe_session !== undefined) summaryParts.push(`RPE ${fixed.rpe_session}/10`);
-  if (fixed.feel !== null && fixed.feel !== undefined) summaryParts.push(`Ressenti ${fixed.feel}/5`);
-  if (fixed.neuromusc_fat !== null && fixed.neuromusc_fat !== undefined) summaryParts.push(`Fatigue NM ${fixed.neuromusc_fat}/5`);
-  if (fixed.carb_gh !== null && fixed.carb_gh !== undefined) summaryParts.push(`Glucides ${fixed.carb_gh} g/h`);
-  if (fixed.gi_comfort !== null && fixed.gi_comfort !== undefined) summaryParts.push(`GI ${fixed.gi_comfort}/5`);
-  if (fixed.thermal_sens !== null && fixed.thermal_sens !== undefined) summaryParts.push(`Thermique ${fixed.thermal_sens}/${fixed.thermal_comf ?? "?"}`);
-  if (fixed.pain_flag === 1) summaryParts.push("Alerte douleur/gene");
-
-  const humanLines = [
-    `[Debrief Post-Sortie · Tier ${debriefData?.tier ?? 1}] ${summaryParts.join(" | ") || "Resume enregistre"}`
-  ];
-  if (debriefData?.transcript) {
-    humanLines.push(String(debriefData.transcript).trim());
+  if (fixed.icu_rpe !== undefined) summaryParts.push(`RPE ${fixed.icu_rpe}/10`);
+  if (fixed.feel !== undefined) summaryParts.push(`Feel ${fixed.feel}/5`);
+  if (fixed.neuromusc_fat !== undefined) summaryParts.push(`NM ${fixed.neuromusc_fat}/5`);
+  if (fixed.carb_gh !== undefined) summaryParts.push(`${fixed.carb_gh} g/h`);
+  if (fixed.gi_comfort !== undefined) summaryParts.push(`GI ${fixed.gi_comfort}/5`);
+  if (fixed.thermal_sens !== undefined) {
+    summaryParts.push(`Thermique ${fixed.thermal_sens}/${fixed.thermal_comf ?? "?"}`);
   }
-  if (adaptiveQa.length > 0) {
-    for (const qa of adaptiveQa) {
-      if (qa?.question && qa?.answer) {
-        humanLines.push(`- ${qa.question} -> ${qa.answer}`);
-      }
+  if (fixed.pain_flag === 1) summaryParts.push("Alerte douleur");
+
+  const modeBadge = mode === "fast_ras" ? "RAS" : `Tier ${debriefData?.tier ?? 1}`;
+  const humanLines = [
+    `[Debrief ${modeBadge}] ${summaryParts.join(" | ") || "Enregistre"}`
+  ];
+
+  const textBody = String(debriefData?.summary_short || debriefData?.transcript || "").trim();
+  if (textBody) {
+    humanLines.push(textBody);
+  }
+  for (const qa of adaptiveQa) {
+    if (qa?.question && qa?.answer) {
+      humanLines.push(`- ${qa.question} -> ${qa.answer}`);
     }
   }
   if (tags.length > 0) {
@@ -93,9 +113,9 @@ export function formatDebriefBlock(debriefData) {
 
   const compactJson = JSON.stringify({
     version: 1,
+    mode,
     recorded_at: debriefData?.recorded_at || new Date().toISOString(),
     tier: debriefData?.tier ?? 1,
-    transcript: String(debriefData?.transcript || "").trim(),
     fixed,
     tags,
     adaptive_qa: adaptiveQa
@@ -106,7 +126,7 @@ export function formatDebriefBlock(debriefData) {
 
 /**
  * Fusion idempotente du bloc debrief dans la description existante :
- * - Conserve les notes utilisateur hors bloc.
+ * - Conserve intactes les notes utilisateur hors bloc.
  * - Remplace proprement tout ancien bloc ---PHYSIOPLUS_DEBIEF_V1--- ... ---END_PHYSIOPLUS_DEBIEF_V1---.
  */
 export function mergeDebriefDescription(existingDescription = "", debriefData = {}) {
@@ -134,14 +154,15 @@ export function buildIntervalsPutPayload({
   debriefData = {},
   includeCustomFields = true
 }) {
-  const fixed = debriefData?.fixed || {};
+  const fixed = getCleanFixedValues(debriefData?.fixed || {});
+  const mode = debriefData?.mode || "vocal_auto";
   const payload = {};
 
-  if (fixed.rpe_session !== null && fixed.rpe_session !== undefined && Number.isFinite(Number(fixed.rpe_session))) {
-    payload.icu_rpe = Number(fixed.rpe_session);
+  if (fixed.icu_rpe !== undefined) {
+    payload.icu_rpe = fixed.icu_rpe;
   }
-  if (fixed.feel !== null && fixed.feel !== undefined && Number.isFinite(Number(fixed.feel))) {
-    payload.feel = Math.round(Number(fixed.feel));
+  if (fixed.feel !== undefined) {
+    payload.feel = Math.round(fixed.feel);
   }
 
   const mergedTags = mergeDeduplicatedTags(existingActivity?.tags, debriefData?.tags);
@@ -151,11 +172,10 @@ export function buildIntervalsPutPayload({
 
   payload.description = mergeDebriefDescription(existingActivity?.description || "", debriefData);
 
-  if (includeCustomFields) {
+  if (includeCustomFields && mode !== "fast_ras") {
     for (const field of CUSTOM_ACTIVITY_FIELDS) {
-      const val = fixed[field];
-      if (val !== null && val !== undefined && val !== "" && Number.isFinite(Number(val))) {
-        payload[field] = Number(val);
+      if (fixed[field] !== undefined) {
+        payload[field] = fixed[field];
       }
     }
   }
@@ -163,9 +183,6 @@ export function buildIntervalsPutPayload({
   return payload;
 }
 
-/**
- * Diagnostique une erreur HTTP ou reseau sur Intervals.icu.
- */
 export function classifySyncError(error, status = null) {
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     return {
@@ -195,7 +212,7 @@ export function classifySyncError(error, status = null) {
   if (error instanceof TypeError || /failed to fetch|networkerror|cors|load failed/i.test(msg)) {
     return {
       code: "CORS",
-      message: "Blocage CORS ou reseau sur PUT Intervals.icu : configurez intervalsProxyUrl ou utilisez 'Copier le bloc description'."
+      message: "Blocage CORS ou reseau sur PUT Intervals.icu : configurez le proxy ou copiez le bloc description."
     };
   }
   return {
@@ -211,10 +228,6 @@ function formatDateYmd(date) {
   return `${y}-${m}-${d}`;
 }
 
-/**
- * Recupere l'activite ciblee depuis Intervals.icu (activity_id ou latest).
- * Signale `isRecent` (< 6h) pour activer le mode degrade ".fit en attente" si besoin.
- */
 export async function fetchDebriefTargetActivity({
   athleteId,
   apiKey,
@@ -272,7 +285,7 @@ export async function fetchDebriefTargetActivity({
   const latestTs = Date.parse(latest?.start_date || latest?.start_date_local || "") || 0;
   const elapsedSec = Number(latest?.elapsed_time || latest?.moving_time || 0);
   const endTs = latestTs + elapsedSec * 1000;
-  const isRecent = endTs > 0 && (Date.now() - endTs) <= RECENT_ACTIVITY_WINDOW_MS;
+  const isRecent = endTs > 0 && Date.now() - endTs <= RECENT_ACTIVITY_WINDOW_MS;
 
   return {
     activity: latest,
@@ -281,10 +294,6 @@ export async function fetchDebriefTargetActivity({
   };
 }
 
-/**
- * Envoie le debrief sur Intervals.icu via PUT /api/v1/activity/{activity_id}.
- * En cas d'erreur 400 avec Custom Fields actives, tente automatiquement un fallback sans Custom Fields.
- */
 export async function syncDebriefToIntervals({
   activityId,
   apiKey,
@@ -329,7 +338,7 @@ export async function syncDebriefToIntervals({
       };
     }
 
-    if (res.status === 400 && includeCustomFields) {
+    if (res.status === 400 && includeCustomFields && debriefData?.mode !== "fast_ras") {
       const fallbackPayload = buildIntervalsPutPayload({
         existingActivity,
         debriefData,

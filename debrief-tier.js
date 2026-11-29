@@ -1,6 +1,6 @@
 /**
- * Moteur deterministe de classification de palier (Tier 1 / 2 / 3)
- * pour le module Post-Sortie PhysioPulse.
+ * Moteur deterministe de classification (Tier 1 / 2 / 3) et detection d'anomalies
+ * (architecture Hybride Fast-Track + Exception-Only) pour PhysioPulse.
  * Calcul 100% local avant tout appel LLM.
  */
 
@@ -25,10 +25,10 @@ export const CONTROLLED_TAGS = Object.freeze([
 ]);
 
 export const TIER_FIXED_FIELDS = Object.freeze({
-  1: Object.freeze(["rpe_session", "feel", "neuromusc_fat"]),
-  2: Object.freeze(["rpe_session", "feel", "neuromusc_fat", "carb_gh", "gi_comfort"]),
+  1: Object.freeze(["icu_rpe", "feel", "neuromusc_fat"]),
+  2: Object.freeze(["icu_rpe", "feel", "neuromusc_fat", "carb_gh", "gi_comfort"]),
   3: Object.freeze([
-    "rpe_session",
+    "icu_rpe",
     "feel",
     "neuromusc_fat",
     "carb_gh",
@@ -38,6 +38,8 @@ export const TIER_FIXED_FIELDS = Object.freeze({
     "pain_flag"
   ])
 });
+
+export const MAX_EXCEPTION_QUESTIONS = 2;
 
 function toNumOrNull(val) {
   if (val === null || val === undefined || val === "") return null;
@@ -134,17 +136,71 @@ export function extractActivityMetrics(activity = {}) {
 }
 
 /**
- * Calcule le palier (1, 2 ou 3), le plafond de questions adaptatives et les champs fixes affiches.
- * @param {object} rawActivity - Activite Intervals.icu ou objet metriques deja extrait.
- * @param {{ painFlag?: number|boolean }} [options]
+ * Detecte les anomalies objectives declenchant des questions par exception (0 a 2 max).
+ */
+export function detectDebriefExceptions(metrics = {}, options = {}) {
+  const painFlag = options.painFlag === 1 || options.painFlag === true ? 1 : 0;
+  const anomalies = [];
+
+  if (metrics.pa_hr_decoupling_pct !== null && metrics.pa_hr_decoupling_pct >= 5) {
+    anomalies.push({
+      code: "decoupling",
+      label: `Pa:Hr ${metrics.pa_hr_decoupling_pct}% >= 5%`
+    });
+  }
+
+  if (
+    (metrics.core_temp_max !== null && metrics.core_temp_max >= 38.4) ||
+    (metrics.avg_temp_c !== null && metrics.avg_temp_c >= 27)
+  ) {
+    const heatTxt =
+      metrics.core_temp_max !== null && metrics.core_temp_max >= 38.4
+        ? `CORE ${metrics.core_temp_max} C >= 38.4`
+        : `Temp ${metrics.avg_temp_c} C >= 27`;
+    anomalies.push({
+      code: "heat",
+      label: heatTxt
+    });
+  }
+
+  if (metrics.w_bal_depletion_pct !== null && metrics.w_bal_depletion_pct >= 65) {
+    anomalies.push({
+      code: "wbal",
+      label: `W'bal depletion ${metrics.w_bal_depletion_pct}% >= 65%`
+    });
+  }
+
+  if (
+    (metrics.intensity_factor !== null && metrics.intensity_factor >= 0.8) ||
+    (metrics.duration_min !== null && metrics.duration_min >= 210) ||
+    (metrics.tss !== null && metrics.tss >= 180)
+  ) {
+    anomalies.push({
+      code: "high_load",
+      label: "Seance cle / charge elevee"
+    });
+  }
+
+  if (painFlag === 1) {
+    anomalies.push({
+      code: "pain",
+      label: "Douleur ou asymetrie signalee"
+    });
+  }
+
+  return anomalies;
+}
+
+/**
+ * Calcule le palier (1, 2 ou 3), les anomalies Exception-Only et le plafond strict (0 a 2 questions).
  */
 export function computeDebriefTier(rawActivity = {}, options = {}) {
-  const m = rawActivity && "duration_min" in rawActivity && "intensity_factor" in rawActivity
-    ? rawActivity
-    : extractActivityMetrics(rawActivity);
+  const m =
+    rawActivity && "duration_min" in rawActivity && "intensity_factor" in rawActivity
+      ? rawActivity
+      : extractActivityMetrics(rawActivity);
 
   const painFlag = options.painFlag === 1 || options.painFlag === true ? 1 : 0;
-
   const ifVal = m.intensity_factor;
   const dur = m.duration_min;
   const tss = m.tss;
@@ -153,13 +209,13 @@ export function computeDebriefTier(rawActivity = {}, options = {}) {
   const wbalDep = m.w_bal_depletion_pct;
   const avgTemp = m.avg_temp_c;
 
-  const heatDetected = (coreMax !== null && coreMax >= 38.2) || (avgTemp !== null && avgTemp >= 25);
+  const heatDetected =
+    (coreMax !== null && coreMax >= 38.2) || (avgTemp !== null && avgTemp >= 25);
   const strongWbalDepletion = wbalDep !== null && wbalDep >= 65;
 
   const reasons = [];
   let tier = 1;
 
-  // Tier 3 prioritaire (seance cle / intervalles / gros volume)
   if (ifVal !== null && ifVal >= 0.8) reasons.push(`IF ${ifVal} >= 0.80`);
   if (dur !== null && dur >= 210) reasons.push(`Duree ${dur} min >= 210`);
   if (tss !== null && tss >= 180) reasons.push(`TSS ${tss} >= 180`);
@@ -168,7 +224,6 @@ export function computeDebriefTier(rawActivity = {}, options = {}) {
   if (reasons.length > 0) {
     tier = 3;
   } else {
-    // Tier 2 (volume / tempo / specifique / contrainte thermique ou derive)
     if (dur !== null && dur >= 150) reasons.push(`Duree ${dur} min >= 150`);
     if (ifVal !== null && ifVal >= 0.65 && ifVal < 0.8) reasons.push(`IF ${ifVal} dans [0.65, 0.80[`);
     if (coreMax !== null && coreMax >= 38.2) reasons.push(`Tcore max ${coreMax} C >= 38.2`);
@@ -185,14 +240,18 @@ export function computeDebriefTier(rawActivity = {}, options = {}) {
       tier = 1;
       reasons.push("Seance facile / recuperation");
     } else {
-      // Cas intermediaire (ex: TSS dans [90, 180[ avec IF/duree manquants)
       tier = 2;
       if (tss !== null && tss >= 90) reasons.push(`TSS ${tss} >= 90`);
     }
   }
 
-  const baseMaxQuestions = tier === 1 ? 1 : tier === 2 ? 3 : 5;
-  const max_questions = baseMaxQuestions + (painFlag === 1 ? 1 : 0);
+  const anomalies = detectDebriefExceptions(m, { painFlag });
+  const baseAnomaliesCount = anomalies.filter((a) => a.code !== "pain").length;
+  const baseMaxQuestions = Math.min(MAX_EXCEPTION_QUESTIONS, baseAnomaliesCount);
+  const max_questions = Math.min(
+    MAX_EXCEPTION_QUESTIONS,
+    baseMaxQuestions + (painFlag === 1 ? 1 : 0)
+  );
 
   let visible_fields;
   if (tier === 1) {
@@ -222,6 +281,7 @@ export function computeDebriefTier(rawActivity = {}, options = {}) {
     tier_label: tierLabel,
     base_max_questions: baseMaxQuestions,
     max_questions,
+    anomalies,
     pain_override: painFlag === 1,
     heat_detected: heatDetected,
     visible_fields,

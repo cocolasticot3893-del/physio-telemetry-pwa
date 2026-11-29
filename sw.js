@@ -1,5 +1,5 @@
 /* Service Worker PhysioPulse Telemetry - Network-First App Shell (zero cache API externe) */
-const CACHE_NAME = "physiopulse-v20261129-debrief";
+const CACHE_NAME = "physiopulse-v20261129-debrief-v2";
 const ASSETS = [
   "./",
   "./index.html",

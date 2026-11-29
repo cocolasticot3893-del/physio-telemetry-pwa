@@ -1,9 +1,9 @@
 /**
- * Interface Tactile Mobile-First (< 45s) pour le Module Post-Sortie PhysioPulse.
+ * Interface Hybride Fast-Track RAS (5 s, 0 IA) + Exception-Only Auto-Commit (15-30 s).
  * - Deep links : ?mode=debrief&target=latest | ?mode=debrief&activity_id=<ID>
- * - Capture audio MediaRecorder (opus/webm/mp4, plafond 3 min) + texte libre (Gboard)
- * - Mode degrade hors-ligne / .fit en attente (IndexedDB queue + synchro differee)
- * - Etape 2 : validation rapide 1-tap, tags controles, questions adaptatives, PUT Intervals.icu
+ * - Voie A : RPE 1-10 + Feel 1-5 + bouton RAS -> PUT immediat sans IA
+ * - Voie B : Vocal 1-tap -> Gemini 3.8 Flash -> Auto-Commit immediat + 0 a 2 questions 1-tap
+ * - Edition manuelle complete masquee dans le tiroir [Corriger]
  */
 
 import { loadVault } from "./vault.js";
@@ -25,22 +25,37 @@ import {
 
 const PROXY_URL_STORAGE_KEY = "PHYSIOPULSE_INTERVALS_PROXY_URL";
 const CUSTOM_FIELDS_OPT_KEY = "PHYSIOPULSE_INCLUDE_CUSTOM_FIELDS";
-const MAX_RECORDING_SEC = 180; // Plafond de securite 3 min
+const MAX_RECORDING_SEC = 180;
 
 const FIXED_FIELD_META = Object.freeze({
-  rpe_session: { label: "RPE Seance", min: 1, max: 10, step: 1, unit: "/10", quick: [2, 4, 6, 7, 8, 9, 10] },
-  feel: { label: "Ressenti (Feel)", min: 1, max: 5, step: 1, unit: "/5", quick: [1, 2, 3, 4, 5] },
-  neuromusc_fat: { label: "Fatigue Neuromusc.", min: 1, max: 5, step: 1, unit: "/5", quick: [1, 2, 3, 4, 5] },
-  carb_gh: { label: "Glucides (g/h)", min: 0, max: 150, step: 10, unit: "g/h", quick: [0, 30, 60, 80, 90, 110] },
-  gi_comfort: { label: "Confort Digestif", min: 1, max: 5, step: 1, unit: "/5", quick: [1, 2, 3, 4, 5] },
-  thermal_sens: { label: "Sensation Thermique", min: -4, max: 4, step: 1, unit: "", quick: [-2, -1, 0, 1, 2, 3, 4] },
-  thermal_comf: { label: "Confort Thermique", min: -4, max: 4, step: 1, unit: "", quick: [-3, -2, -1, 0, 1, 2] },
-  pain_flag: { label: "Douleur / Asymetrie", min: 0, max: 1, step: 1, unit: "", quick: [0, 1] }
+  icu_rpe: { label: "RPE Seance", min: 1, max: 10, unit: "/10", quick: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+  feel: { label: "Ressenti (Feel)", min: 1, max: 5, unit: "/5", quick: [1, 2, 3, 4, 5] },
+  neuromusc_fat: { label: "Fatigue NM", min: 1, max: 5, unit: "/5", quick: [1, 2, 3, 4, 5] },
+  carb_gh: { label: "Glucides (g/h)", min: 0, max: 150, unit: "g/h", quick: [0, 40, 60, 80, 90, 110] },
+  gi_comfort: { label: "Confort Digestif", min: 1, max: 5, unit: "/5", quick: [1, 2, 3, 4, 5] },
+  thermal_sens: { label: "Sensation Therm.", min: -4, max: 4, unit: "", quick: [-2, -1, 0, 1, 2, 3, 4] },
+  thermal_comf: { label: "Confort Therm.", min: -4, max: 4, unit: "", quick: [-3, -2, -1, 0, 1, 2] },
+  pain_flag: { label: "Douleur / Asym.", min: 0, max: 1, unit: "", quick: [0, 1] }
 });
+
+function createEmptyFixedValues() {
+  return {
+    icu_rpe: null,
+    feel: null,
+    thermal_sens: null,
+    thermal_comf: null,
+    gi_comfort: null,
+    carb_gh: null,
+    neuromusc_fat: null,
+    pain_flag: null
+  };
+}
 
 const state = {
   open: false,
-  step: 1,
+  view: "capture", // "capture" | "result"
+  mode: "fast_ras", // "fast_ras" | "vocal_auto" | "vocal_exception"
+  editOpen: false,
   targetMode: "latest",
   targetActivityId: null,
   activity: null,
@@ -56,20 +71,15 @@ const state = {
   recordTimerId: null,
   recordStartedAt: 0,
   currentQueueId: null,
+  currentArchiveId: null,
+  recordedAt: null,
   freeText: "",
   aiResult: null,
-  fixedValues: {
-    rpe_session: null,
-    feel: null,
-    thermal_sens: null,
-    thermal_comf: null,
-    gi_comfort: null,
-    carb_gh: null,
-    neuromusc_fat: null,
-    pain_flag: 0
-  },
+  fixedValues: createEmptyFixedValues(),
   selectedTags: new Set(),
   adaptiveAnswers: {},
+  lastSyncOk: false,
+  lastSyncNote: "",
   lastDescriptionBlock: "",
   busy: false
 };
@@ -151,6 +161,39 @@ function showDebriefAlert(message, tone = "info") {
   el.textContent = message;
 }
 
+function resetCaptureDraft() {
+  stopMediaTracks();
+  state.view = "capture";
+  state.editOpen = false;
+  state.mode = "fast_ras";
+  state.audioChunks = [];
+  state.audioBlob = null;
+  state.audioMimeType = null;
+  state.audioDurationSec = 0;
+  state.currentQueueId = null;
+  state.currentArchiveId = null;
+  state.recordedAt = null;
+  state.freeText = "";
+  state.aiResult = null;
+  state.fixedValues = createEmptyFixedValues();
+  state.selectedTags = new Set();
+  state.adaptiveAnswers = {};
+  state.lastSyncOk = false;
+  state.lastSyncNote = "";
+  state.lastDescriptionBlock = "";
+
+  const recBtn = $("btn-debrief-rec");
+  if (recBtn) {
+    recBtn.classList.remove("is-recording");
+    recBtn.innerHTML = `<span aria-hidden="true">&#127908;</span><span>Enregistrer le vocal</span>`;
+  }
+  if ($("debrief-rec-timer")) $("debrief-rec-timer").textContent = "00:00 / 03:00";
+  if ($("debrief-audio-status")) $("debrief-audio-status").textContent = "Pret (15-30 s suffisent)";
+  if ($("debrief-free-text")) $("debrief-free-text").value = "";
+  showDebriefAlert("", "info");
+  renderCurrentView();
+}
+
 function renderActivitySummary() {
   const box = $("debrief-activity-summary");
   const selectEl = $("debrief-activity-select");
@@ -160,7 +203,7 @@ function renderActivitySummary() {
     if (state.recentActivities.length > 0) {
       selectEl.hidden = false;
       selectEl.innerHTML =
-        `<option value="">-- Mode Debrief en attente (sans activite) --</option>` +
+        `<option value="">-- Mode en attente (.fit / sans activite) --</option>` +
         state.recentActivities
           .map((act) => {
             const dateStr = String(act.start_date_local || "").slice(0, 16).replace("T", " ");
@@ -173,16 +216,16 @@ function renderActivitySummary() {
     }
   }
 
-  const tierRes = computeDebriefTier(state.activity || {}, { painFlag: state.fixedValues.pain_flag });
+  const tierRes = computeDebriefTier(state.activity || {}, { painFlag: state.fixedValues.pain_flag === 1 ? 1 : 0 });
   state.tierResult = tierRes;
 
   if (!state.activity || state.isPendingFitMode) {
     box.innerHTML = `
       <div class="debrief-meta-row">
-        <span class="badge badge-warn">Mode Debrief en attente (.fit / hors-ligne)</span>
-        <span class="badge badge-info">${escapeHtml(tierRes.tier_label)}</span>
+        <span class="badge badge-warn">En attente (.fit / hors-ligne)</span>
+        <span class="badge badge-info">Stockage IndexedDB actif</span>
       </div>
-      <p class="debrief-meta-sub">Aucune activite recente (&lt; 6h) detectee ou hors-ligne. Enregistrez votre vocal maintenant : il sera stocke en securite dans IndexedDB.</p>
+      <p class="debrief-meta-sub">Aucune activite recente (&lt; 6h) detectee : enregistrez votre RAS ou vocal, synchro auto ensuite.</p>
     `;
     return;
   }
@@ -193,16 +236,178 @@ function renderActivitySummary() {
     m.intensity_factor !== null ? `IF ${m.intensity_factor}` : null,
     m.tss !== null ? `TSS ${Math.round(m.tss)}` : null,
     m.pa_hr_decoupling_pct !== null ? `Pa:Hr ${m.pa_hr_decoupling_pct}%` : null,
-    m.core_temp_max !== null ? `Tcore ${m.core_temp_max}°C` : null
+    m.core_temp_max !== null ? `CORE ${m.core_temp_max} C` : null
   ].filter(Boolean);
+
+  const anomalyBadge =
+    tierRes.anomalies.length > 0
+      ? `<span class="badge badge-warn">${tierRes.anomalies.length} anomalie(s) · max ${tierRes.max_questions} Q</span>`
+      : `<span class="badge badge-info">RAS metrique · 0 Q</span>`;
 
   box.innerHTML = `
     <div class="debrief-meta-row">
       <strong>${escapeHtml(m.name)}</strong>
-      <span class="badge badge-info">${escapeHtml(tierRes.tier_label)}</span>
+      ${anomalyBadge}
     </div>
-    <p class="debrief-meta-sub">${escapeHtml(stats.join(" · ") || "Metriques partielles")} · Max ${tierRes.max_questions} question(s)</p>
+    <p class="debrief-meta-sub">${escapeHtml(stats.join(" · ") || "Metriques partielles")}</p>
   `;
+}
+
+function renderFastTrackRows() {
+  const rpeBox = $("debrief-fast-rpe");
+  const feelBox = $("debrief-fast-feel");
+  if (rpeBox) {
+    rpeBox.innerHTML = FIXED_FIELD_META.icu_rpe.quick
+      .map((val) => {
+        const sel = state.fixedValues.icu_rpe !== null && Number(state.fixedValues.icu_rpe) === val ? "is-selected" : "";
+        return `<button type="button" class="debrief-chip debrief-fast-chip ${sel}" data-fast-field="icu_rpe" data-val="${val}">${val}</button>`;
+      })
+      .join("");
+  }
+  if (feelBox) {
+    const feelLabels = { 1: "1", 2: "2", 3: "3", 4: "4", 5: "5" };
+    feelBox.innerHTML = FIXED_FIELD_META.feel.quick
+      .map((val) => {
+        const sel = state.fixedValues.feel !== null && Number(state.fixedValues.feel) === val ? "is-selected" : "";
+        return `<button type="button" class="debrief-chip debrief-fast-chip ${sel}" data-fast-field="feel" data-val="${val}">${feelLabels[val]}</button>`;
+      })
+      .join("");
+  }
+}
+
+function buildCompactSummaryLine() {
+  const f = state.fixedValues;
+  const parts = [];
+  if (f.icu_rpe !== null && f.icu_rpe !== undefined) parts.push(`RPE ${f.icu_rpe}`);
+  if (f.feel !== null && f.feel !== undefined) parts.push(`Feel ${f.feel}/5`);
+  if (f.carb_gh !== null && f.carb_gh !== undefined) parts.push(`${f.carb_gh} g/h`);
+  if (f.gi_comfort !== null && f.gi_comfort !== undefined) parts.push(`GI ${f.gi_comfort}/5`);
+  if (f.neuromusc_fat !== null && f.neuromusc_fat !== undefined) parts.push(`NM ${f.neuromusc_fat}/5`);
+  if (f.thermal_sens !== null && f.thermal_sens !== undefined) parts.push(`Therm ${f.thermal_sens}`);
+  if (f.pain_flag === 1) parts.push("Douleur");
+  const tags = [...state.selectedTags];
+  if (tags.length > 0) parts.push(tags.join(" "));
+  return parts.join(" · ") || "Donnees enregistrees";
+}
+
+function renderResultView() {
+  const banner = $("debrief-commit-banner");
+  const statusTitle = $("debrief-commit-title");
+  const summaryLine = $("debrief-commit-summary");
+  const exceptionsBox = $("debrief-exceptions-box");
+  const editDrawer = $("debrief-edit-drawer");
+  const toggleEditBtn = $("btn-debrief-toggle-edit");
+
+  if (banner) {
+    banner.classList.toggle("is-ok", state.lastSyncOk);
+    banner.classList.toggle("is-warn", !state.lastSyncOk);
+  }
+  if (statusTitle) {
+    statusTitle.textContent = state.lastSyncNote || (state.lastSyncOk ? "Enregistre sur Intervals.icu" : "Archive localement");
+  }
+  if (summaryLine) {
+    summaryLine.textContent = buildCompactSummaryLine();
+  }
+  if (toggleEditBtn) {
+    toggleEditBtn.textContent = state.editOpen ? "Masquer" : "Corriger";
+  }
+
+  const questions = state.aiResult?.adaptive_questions || [];
+  if (exceptionsBox) {
+    if (questions.length === 0) {
+      exceptionsBox.hidden = true;
+      exceptionsBox.innerHTML = "";
+    } else {
+      exceptionsBox.hidden = false;
+      exceptionsBox.innerHTML = questions
+        .map((q, idx) => {
+          const selected = state.adaptiveAnswers[q.id] || "";
+          const optsHtml = q.options
+            .map((opt) => {
+              const isSel = selected === opt ? "is-selected" : "";
+              return `<button type="button" class="debrief-chip ${isSel}" data-qid="${escapeHtml(q.id)}" data-opt="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`;
+            })
+            .join("");
+          const doneTag = selected ? `<span class="debrief-q-saved">&#10003; Enregistre</span>` : "";
+          return `
+            <div class="debrief-question-card">
+              <div class="debrief-question-head">
+                <span class="debrief-question-title">${idx + 1}/ ${escapeHtml(q.question)}</span>
+                ${doneTag}
+              </div>
+              <div class="debrief-chips-row">${optsHtml}</div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+  }
+
+  if (editDrawer) {
+    editDrawer.hidden = !state.editOpen;
+    if (state.editOpen) {
+      const transcriptEl = $("debrief-transcript-edit");
+      if (transcriptEl) {
+        transcriptEl.value = state.aiResult?.summary_short || state.aiResult?.transcript_clean || state.freeText || "";
+      }
+      renderFixedFieldsGrid();
+      renderTagsGrid();
+    }
+  }
+}
+
+function renderCurrentView() {
+  const captureEl = $("debrief-capture-view");
+  const resultEl = $("debrief-result-view");
+  if (captureEl) captureEl.hidden = state.view !== "capture";
+  if (resultEl) resultEl.hidden = state.view !== "result";
+
+  renderActivitySummary();
+  if (state.view === "capture") {
+    renderFastTrackRows();
+  } else {
+    renderResultView();
+  }
+}
+
+function renderFixedFieldsGrid() {
+  const container = $("debrief-fixed-fields");
+  if (!container) return;
+
+  const allKeys = Object.keys(FIXED_FIELD_META);
+  container.innerHTML = allKeys
+    .map((key) => {
+      const meta = FIXED_FIELD_META[key];
+      const val = state.fixedValues[key];
+      const isMissing = val === null || val === undefined || val === "";
+      const buttonsHtml = meta.quick
+        .map((optVal) => {
+          const active = !isMissing && Number(val) === Number(optVal) ? "is-selected" : "";
+          const label = key === "pain_flag" ? (optVal === 1 ? "Oui (1)" : "Non (0)") : `${optVal}`;
+          return `<button type="button" class="debrief-chip ${active}" data-field="${key}" data-val="${optVal}">${label}</button>`;
+        })
+        .join("");
+
+      return `
+        <div class="debrief-field-card">
+          <div class="debrief-field-head">
+            <span class="debrief-field-label">${escapeHtml(meta.label)}</span>
+            <span class="debrief-field-val">${isMissing ? "null" : `${val}${meta.unit ? " " + meta.unit : ""}`}</span>
+          </div>
+          <div class="debrief-chips-row">${buttonsHtml}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderTagsGrid() {
+  const container = $("debrief-tags-grid");
+  if (!container) return;
+  container.innerHTML = CONTROLLED_TAGS.map((tag) => {
+    const active = state.selectedTags.has(tag) ? "is-selected" : "";
+    return `<button type="button" class="debrief-chip debrief-tag-chip ${active}" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`;
+  }).join("");
 }
 
 async function refreshPendingBanner() {
@@ -233,20 +438,20 @@ async function loadTargetActivity() {
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     state.activity = null;
     state.isPendingFitMode = true;
-    renderActivitySummary();
-    showDebriefAlert("Mode hors-ligne : enregistrez votre debrief en attente, il sera synchronise au retour reseau.", "warn");
+    renderCurrentView();
+    showDebriefAlert("Mode hors-ligne : vos saisies seront archivees localement et synchronisees au retour reseau.", "warn");
     return;
   }
 
   if (!vault.INTERVALS_API_KEY) {
     state.activity = null;
     state.isPendingFitMode = true;
-    renderActivitySummary();
-    showDebriefAlert("Cle INTERVALS_API_KEY manquante : mode hors-ligne actif (ouvrez le coffre-fort pour synchroniser).", "warn");
+    renderCurrentView();
+    showDebriefAlert("Cle INTERVALS_API_KEY manquante : mode hors-ligne actif.", "warn");
     return;
   }
 
-  showDebriefAlert("Chargement de l'activite Intervals.icu...", "info");
+  showDebriefAlert("Chargement de la derniere seance Intervals.icu...", "info");
   try {
     const res = await fetchDebriefTargetActivity({
       athleteId: vault.INTERVALS_ATHLETE_ID,
@@ -262,14 +467,14 @@ async function loadTargetActivity() {
     } else {
       state.activity = null;
       state.isPendingFitMode = true;
-      showDebriefAlert("Aucune activite recente (< 6h) sur Intervals.icu : mode 'Debrief en attente' active (ou choisissez une seance dans la liste).", "warn");
+      showDebriefAlert("Aucune activite recente (< 6h) : choisissez une seance ou enregistrez en attente.", "warn");
     }
   } catch (err) {
     state.activity = null;
     state.isPendingFitMode = true;
-    showDebriefAlert(`Impossible de charger l'activite (${err.message}). Mode 'Debrief en attente' active.`, "warn");
+    showDebriefAlert(`Chargement activite impossible (${err.message}). Mode en attente actif.`, "warn");
   }
-  renderActivitySummary();
+  renderCurrentView();
 }
 
 function stopMediaTracks() {
@@ -296,7 +501,7 @@ async function toggleRecording() {
   }
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showDebriefAlert("Enregistrement micro non supporte sur ce navigateur. Utilisez le champ texte libre (dictee Gboard).", "warn");
+    showDebriefAlert("Micro non supporte sur ce navigateur. Utilisez la dictee Gboard dans le champ texte.", "warn");
     return;
   }
 
@@ -326,10 +531,9 @@ async function toggleRecording() {
         recBtn.innerHTML = `<span aria-hidden="true">&#127908;</span><span>Re-enregistrer</span>`;
       }
       if (audioStatusEl) {
-        audioStatusEl.textContent = `Audio capture (${formatTimer(durationSec)}, ${(state.audioBlob.size / 1024).toFixed(0)} Ko) · Sauvegarde IndexedDB OK`;
+        audioStatusEl.textContent = `Audio pret (${formatTimer(durationSec)}, ${(state.audioBlob.size / 1024).toFixed(0)} Ko)`;
       }
 
-      // Sauvegarde immediate dans IndexedDB (queue)
       const freeText = ($("debrief-free-text")?.value || "").trim();
       try {
         const saved = await saveCaptureToQueue({
@@ -345,7 +549,7 @@ async function toggleRecording() {
         state.currentQueueId = saved.id;
         await refreshPendingBanner();
       } catch (dbErr) {
-        showDebriefAlert(`Avertissement stockage local : ${dbErr.message}`, "warn");
+        showDebriefAlert(`Avertissement IndexedDB : ${dbErr.message}`, "warn");
       }
     };
 
@@ -365,12 +569,224 @@ async function toggleRecording() {
       }
       if (elapsed >= MAX_RECORDING_SEC && state.mediaRecorder?.state === "recording") {
         state.mediaRecorder.stop();
-        showDebriefAlert("Plafond de 3 minutes atteint : enregistrement arrete et sauvegarde.", "info");
+        showDebriefAlert("Plafond de 3 minutes atteint : audio sauvegarde.", "info");
       }
     }, 250);
   } catch (err) {
     stopMediaTracks();
-    showDebriefAlert(`Acces micro refuse ou indisponible (${err.message}). Utilisez le champ texte libre.`, "warn");
+    showDebriefAlert(`Micro refuse ou indisponible (${err.message}). Utilisez le champ texte.`, "warn");
+  }
+}
+
+function buildCurrentDebriefData() {
+  const editedText = state.editOpen ? ($("debrief-transcript-edit")?.value || "").trim() : "";
+  const summaryShort = editedText || state.aiResult?.summary_short || state.freeText || "";
+  const transcript = editedText || state.aiResult?.transcript_clean || state.freeText || "";
+  const questions = state.aiResult?.adaptive_questions || [];
+  const adaptive_qa = questions
+    .filter((q) => Boolean(state.adaptiveAnswers[q.id]))
+    .map((q) => ({
+      id: q.id,
+      category: q.category,
+      question: q.question,
+      answer: state.adaptiveAnswers[q.id]
+    }));
+
+  if (!state.recordedAt) {
+    state.recordedAt = new Date().toISOString();
+  }
+
+  return {
+    id: state.currentArchiveId,
+    version: 1,
+    mode: state.mode,
+    recorded_at: state.recordedAt,
+    activity_id: state.activity?.id ? String(state.activity.id) : null,
+    activity_name: state.activity?.name || null,
+    tier: state.tierResult?.tier ?? 1,
+    summary_short: summaryShort,
+    transcript,
+    fixed: { ...state.fixedValues },
+    tags: [...state.selectedTags],
+    adaptive_qa
+  };
+}
+
+/**
+ * Sauvegarde dans IndexedDB (idempotent via currentArchiveId) et PUT sur Intervals.icu.
+ */
+async function commitCurrentDebrief({ isUpdate = false } = {}) {
+  const copyBtn = $("btn-debrief-copy-block");
+  const debriefData = buildCurrentDebriefData();
+  const blockText = formatDebriefBlock(debriefData);
+  state.lastDescriptionBlock = blockText;
+
+  const savedEntry = await saveArchiveEntry({
+    ...debriefData,
+    sync_status: "pending_sync",
+    intervals_description: blockText
+  });
+  state.currentArchiveId = savedEntry.id;
+
+  if (!debriefData.activity_id) {
+    state.lastSyncOk = false;
+    state.lastSyncNote = "Archive localement (en attente .fit)";
+    if (copyBtn) copyBtn.hidden = false;
+    await refreshPendingBanner();
+    renderCurrentView();
+    return false;
+  }
+
+  const vault = loadVault();
+  if (!vault.INTERVALS_API_KEY) {
+    state.lastSyncOk = false;
+    state.lastSyncNote = "Archive localement (cle Intervals manquante)";
+    if (copyBtn) copyBtn.hidden = false;
+    await refreshPendingBanner();
+    renderCurrentView();
+    return false;
+  }
+
+  const includeCustom = state.mode === "fast_ras" ? false : getIncludeCustomFields();
+  const syncRes = await syncDebriefToIntervals({
+    activityId: debriefData.activity_id,
+    apiKey: vault.INTERVALS_API_KEY,
+    existingActivity: state.activity || {},
+    debriefData,
+    includeCustomFields: includeCustom,
+    proxyUrl: getProxyUrl()
+  });
+
+  if (syncRes.ok) {
+    if (state.activity) {
+      state.activity.description = syncRes.payload.description;
+      if (Array.isArray(syncRes.payload.tags)) {
+        state.activity.tags = syncRes.payload.tags;
+      }
+    }
+    await saveArchiveEntry({
+      ...savedEntry,
+      sync_status: "synced",
+      sync_error: null
+    });
+    if (state.currentQueueId) {
+      await deleteQueueItem(state.currentQueueId).catch(() => {});
+      state.currentQueueId = null;
+    }
+    state.lastSyncOk = true;
+    const fb = syncRes.usedFallbackWithoutCustomFields ? " (sans Custom Fields)" : "";
+    state.lastSyncNote = isUpdate
+      ? `Mis a jour sur Intervals.icu${fb}`
+      : `Enregistre sur Intervals.icu${fb}`;
+    if (copyBtn) copyBtn.hidden = true;
+    showDebriefAlert("", "info");
+  } else {
+    await saveArchiveEntry({
+      ...savedEntry,
+      sync_status: "pending_sync",
+      sync_error: `${syncRes.code}: ${syncRes.message}`
+    });
+    state.lastSyncOk = false;
+    state.lastSyncNote = `Archive localement ([${syncRes.code}] synchro differee)`;
+    showDebriefAlert(`[${syncRes.code}] ${syncRes.message}`, "crit");
+    if (copyBtn) copyBtn.hidden = false;
+  }
+
+  await refreshPendingBanner();
+  renderCurrentView();
+  return syncRes.ok;
+}
+
+async function handleFastRasSave() {
+  if (state.busy) return;
+  if (state.fixedValues.icu_rpe === null && state.fixedValues.feel === null) {
+    showDebriefAlert("Selectionnez au moins RPE ou Feel en 1 tap avant d'enregistrer.", "warn");
+    return;
+  }
+
+  state.busy = true;
+  const btn = $("btn-debrief-fast-ras");
+  if (btn) btn.disabled = true;
+
+  try {
+    state.mode = "fast_ras";
+    state.aiResult = null;
+    state.adaptiveAnswers = {};
+    state.selectedTags = new Set();
+    state.view = "result";
+    state.editOpen = false;
+    showDebriefAlert("Enregistrement rapide sur Intervals.icu...", "info");
+    await commitCurrentDebrief({ isUpdate: false });
+  } catch (err) {
+    showDebriefAlert(`Erreur enregistrement : ${err.message}`, "crit");
+  } finally {
+    state.busy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleVocalAutoCommit() {
+  if (state.busy) return;
+
+  if (state.mediaRecorder && state.mediaRecorder.state === "recording") {
+    showDebriefAlert("Arretez d'abord l'enregistrement micro avant d'envoyer.", "warn");
+    return;
+  }
+
+  const freeText = ($("debrief-free-text")?.value || "").trim();
+  state.freeText = freeText;
+
+  if (!state.audioBlob && !freeText) {
+    showDebriefAlert("Enregistrez un vocal ou saisissez un texte libre (ou utilisez RAS ci-dessus).", "warn");
+    return;
+  }
+
+  const vault = loadVault();
+  if (!vault.GEMINI_API_KEY) {
+    showDebriefAlert("Cle GEMINI_API_KEY manquante dans le coffre-fort.", "crit");
+    return;
+  }
+
+  state.busy = true;
+  const btn = $("btn-debrief-analyze");
+  if (btn) btn.disabled = true;
+  showDebriefAlert("Analyse Gemini 3.8 Flash + enregistrement auto...", "info");
+
+  try {
+    const tierResult = computeDebriefTier(state.activity || {}, { painFlag: 0 });
+    state.tierResult = tierResult;
+
+    const result = await analyzeDebriefWithGemini({
+      geminiApiKey: vault.GEMINI_API_KEY,
+      tierResult,
+      audioBlob: state.audioBlob,
+      audioMimeType: state.audioMimeType,
+      freeText
+    });
+
+    state.aiResult = result;
+    state.fixedValues = {
+      icu_rpe: result.icu_rpe ?? state.fixedValues.icu_rpe,
+      feel: result.feel ?? state.fixedValues.feel,
+      thermal_sens: result.thermal_sens,
+      thermal_comf: result.thermal_comf,
+      gi_comfort: result.gi_comfort,
+      carb_gh: result.carb_gh,
+      neuromusc_fat: result.neuromusc_fat,
+      pain_flag: result.pain_flag === 1 ? 1 : null
+    };
+    state.selectedTags = new Set(result.prefilled_tags || []);
+    state.adaptiveAnswers = {};
+    state.mode = result.adaptive_questions.length > 0 ? "vocal_exception" : "vocal_auto";
+    state.view = "result";
+    state.editOpen = false;
+
+    await commitCurrentDebrief({ isUpdate: false });
+  } catch (err) {
+    showDebriefAlert(`Erreur analyse Gemini : ${err.message}`, "crit");
+  } finally {
+    state.busy = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -392,67 +808,7 @@ async function handleSavePendingOnly() {
   });
   state.currentQueueId = saved.id;
   await refreshPendingBanner();
-  showDebriefAlert("Debrief sauvegarde localement en attente (.fit / reseau).", "ok");
-}
-
-function renderStep2() {
-  const step1El = $("debrief-step-1");
-  const step2El = $("debrief-step-2");
-  if (step1El) step1El.hidden = state.step !== 1;
-  if (step2El) step2El.hidden = state.step !== 2;
-  if (state.step !== 2) return;
-
-  const transcriptEl = $("debrief-transcript-edit");
-  if (transcriptEl && state.aiResult) {
-    transcriptEl.value = state.aiResult.transcript_clean || state.freeText || "";
-  }
-
-  renderFixedFieldsGrid();
-  renderTagsGrid();
-  renderAdaptiveQuestions();
-}
-
-function renderFixedFieldsGrid() {
-  const container = $("debrief-fixed-fields");
-  if (!container) return;
-
-  const tierRes = computeDebriefTier(state.activity || {}, { painFlag: state.fixedValues.pain_flag });
-  state.tierResult = tierRes;
-  const fieldsToShow = tierRes.visible_fields;
-
-  container.innerHTML = fieldsToShow
-    .map((key) => {
-      const meta = FIXED_FIELD_META[key];
-      const val = state.fixedValues[key];
-      const isMissing = val === null || val === undefined || val === "";
-      const buttonsHtml = meta.quick
-        .map((optVal) => {
-          const active = !isMissing && Number(val) === Number(optVal) ? "is-selected" : "";
-          const label = key === "pain_flag" ? (optVal === 1 ? "Oui (1)" : "Non (0)") : `${optVal}`;
-          return `<button type="button" class="debrief-chip ${active}" data-field="${key}" data-val="${optVal}">${label}</button>`;
-        })
-        .join("");
-
-      return `
-        <div class="debrief-field-card ${isMissing ? "is-missing-field" : ""}">
-          <div class="debrief-field-head">
-            <span class="debrief-field-label">${escapeHtml(meta.label)}</span>
-            <span class="debrief-field-val">${isMissing ? "Manquant" : `${val}${meta.unit ? " " + meta.unit : ""}`}</span>
-          </div>
-          <div class="debrief-chips-row">${buttonsHtml}</div>
-        </div>
-      `;
-    })
-    .join("");
-}
-
-function renderTagsGrid() {
-  const container = $("debrief-tags-grid");
-  if (!container) return;
-  container.innerHTML = CONTROLLED_TAGS.map((tag) => {
-    const active = state.selectedTags.has(tag) ? "is-selected" : "";
-    return `<button type="button" class="debrief-chip debrief-tag-chip ${active}" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`;
-  }).join("");
+  showDebriefAlert("Vocal sauvegarde localement en attente (.fit / reseau).", "ok");
 }
 
 function trySyncQuestionToFixedField(questionObj, answerText) {
@@ -463,7 +819,7 @@ function trySyncQuestionToFixedField(questionObj, answerText) {
   else if (keyText.includes("gi_comfort") || keyText.includes("digest")) targetField = "gi_comfort";
   else if (keyText.includes("carb") || keyText.includes("glucid")) targetField = "carb_gh";
   else if (keyText.includes("neuromusc") || keyText.includes("muscul")) targetField = "neuromusc_fat";
-  else if (keyText.includes("rpe")) targetField = "rpe_session";
+  else if (keyText.includes("rpe")) targetField = "icu_rpe";
   else if (keyText.includes("feel") || keyText.includes("ressenti")) targetField = "feel";
   else if (keyText.includes("pain") || keyText.includes("douleur") || keyText.includes("asymet")) targetField = "pain_flag";
 
@@ -477,202 +833,11 @@ function trySyncQuestionToFixedField(questionObj, answerText) {
     const meta = FIXED_FIELD_META[targetField];
     if (Number.isFinite(num) && num >= meta.min && num <= meta.max) {
       state.fixedValues[targetField] = num;
-      renderFixedFieldsGrid();
       return;
     }
   }
-  if (targetField === "pain_flag" && /oui|douleur|gene|asymet/i.test(answerText)) {
+  if (targetField === "pain_flag" && /oui|douleur|gene|asymet|perte|respi/i.test(answerText)) {
     state.fixedValues.pain_flag = 1;
-    renderFixedFieldsGrid();
-  }
-}
-
-function renderAdaptiveQuestions() {
-  const container = $("debrief-questions-list");
-  if (!container) return;
-  const questions = state.aiResult?.adaptive_questions || [];
-  if (questions.length === 0) {
-    container.innerHTML = `<p class="debrief-meta-sub">Aucune question complementaire necessaire pour cette seance.</p>`;
-    return;
-  }
-
-  container.innerHTML = questions
-    .map((q) => {
-      const selected = state.adaptiveAnswers[q.id] || "";
-      const optsHtml = q.options
-        .map((opt) => {
-          const isSel = selected === opt ? "is-selected" : "";
-          return `<button type="button" class="debrief-chip ${isSel}" data-qid="${escapeHtml(q.id)}" data-opt="${escapeHtml(opt)}">${escapeHtml(opt)}</button>`;
-        })
-        .join("");
-      return `
-        <div class="debrief-question-card">
-          <div class="debrief-question-title">${escapeHtml(q.question)}</div>
-          <div class="debrief-chips-row">${optsHtml}</div>
-        </div>
-      `;
-    })
-    .join("");
-}
-
-async function handleAnalyze() {
-  if (state.busy) return;
-  const freeText = ($("debrief-free-text")?.value || "").trim();
-  state.freeText = freeText;
-
-  if (!state.audioBlob && !freeText) {
-    showDebriefAlert("Enregistrez un vocal ou saisissez un texte libre avant d'analyser.", "warn");
-    return;
-  }
-
-  const vault = loadVault();
-  if (!vault.GEMINI_API_KEY) {
-    showDebriefAlert("Cle GEMINI_API_KEY manquante dans le coffre-fort.", "crit");
-    return;
-  }
-
-  state.busy = true;
-  const btn = $("btn-debrief-analyze");
-  if (btn) btn.disabled = true;
-  showDebriefAlert("Analyse multimodale Gemini (gemini-3.8-flash) en cours...", "info");
-
-  try {
-    const tierResult = computeDebriefTier(state.activity || {}, { painFlag: 0 });
-    state.tierResult = tierResult;
-
-    const result = await analyzeDebriefWithGemini({
-      geminiApiKey: vault.GEMINI_API_KEY,
-      tierResult,
-      audioBlob: state.audioBlob,
-      audioMimeType: state.audioMimeType,
-      freeText
-    });
-
-    state.aiResult = result;
-    state.fixedValues = {
-      rpe_session: result.rpe_session,
-      feel: result.feel,
-      thermal_sens: result.thermal_sens,
-      thermal_comf: result.thermal_comf,
-      gi_comfort: result.gi_comfort,
-      carb_gh: result.carb_gh,
-      neuromusc_fat: result.neuromusc_fat,
-      pain_flag: result.pain_flag ?? 0
-    };
-    state.selectedTags = new Set(result.prefilled_tags || []);
-    state.adaptiveAnswers = {};
-    state.step = 2;
-    showDebriefAlert("", "info");
-    renderStep2();
-  } catch (err) {
-    showDebriefAlert(`Erreur analyse Gemini : ${err.message}`, "crit");
-  } finally {
-    state.busy = false;
-    if (btn) btn.disabled = false;
-  }
-}
-
-function buildCurrentDebriefData() {
-  const transcript = ($("debrief-transcript-edit")?.value || state.aiResult?.transcript_clean || state.freeText || "").trim();
-  const questions = state.aiResult?.adaptive_questions || [];
-  const adaptive_qa = questions
-    .filter((q) => Boolean(state.adaptiveAnswers[q.id]))
-    .map((q) => ({
-      id: q.id,
-      category: q.category,
-      question: q.question,
-      answer: state.adaptiveAnswers[q.id]
-    }));
-
-  return {
-    version: 1,
-    recorded_at: new Date().toISOString(),
-    activity_id: state.activity?.id ? String(state.activity.id) : null,
-    activity_name: state.activity?.name || null,
-    tier: state.tierResult?.tier ?? 1,
-    transcript,
-    fixed: { ...state.fixedValues },
-    tags: [...state.selectedTags],
-    adaptive_qa
-  };
-}
-
-async function handleSaveToIntervals() {
-  if (state.busy) return;
-  state.busy = true;
-  const saveBtn = $("btn-debrief-save");
-  const copyBtn = $("btn-debrief-copy-block");
-  if (saveBtn) saveBtn.disabled = true;
-
-  const debriefData = buildCurrentDebriefData();
-  const blockText = formatDebriefBlock(debriefData);
-  state.lastDescriptionBlock = blockText;
-
-  // Toujours sauvegarder dans IndexedDB (archive) avant le PUT
-  const archiveEntry = await saveArchiveEntry({
-    ...debriefData,
-    sync_status: "pending_sync",
-    intervals_description: blockText
-  });
-
-  if (!debriefData.activity_id) {
-    showDebriefAlert("Debrief archive localement en attente d'une activite (.fit). Cliquez sur 'Synchroniser' des qu'elle apparait.", "warn");
-    if (copyBtn) copyBtn.hidden = false;
-    await refreshPendingBanner();
-    state.busy = false;
-    if (saveBtn) saveBtn.disabled = false;
-    return;
-  }
-
-  const vault = loadVault();
-  showDebriefAlert("Enregistrement sur Intervals.icu...", "info");
-
-  try {
-    const syncRes = await syncDebriefToIntervals({
-      activityId: debriefData.activity_id,
-      apiKey: vault.INTERVALS_API_KEY,
-      existingActivity: state.activity || {},
-      debriefData,
-      includeCustomFields: getIncludeCustomFields(),
-      proxyUrl: getProxyUrl()
-    });
-
-    if (syncRes.ok) {
-      await saveArchiveEntry({
-        ...archiveEntry,
-        sync_status: "synced",
-        sync_error: null
-      });
-      if (state.currentQueueId) {
-        await deleteQueueItem(state.currentQueueId).catch(() => {});
-        state.currentQueueId = null;
-      }
-      const fallbackNote = syncRes.usedFallbackWithoutCustomFields
-        ? " (fallback auto sans Custom Fields apres HTTP 400)"
-        : "";
-      showDebriefAlert(`Debrief enregistre sur Intervals.icu${fallbackNote} et archive localement.`, "ok");
-      if (copyBtn) copyBtn.hidden = true;
-    } else {
-      await saveArchiveEntry({
-        ...archiveEntry,
-        sync_status: "pending_sync",
-        sync_error: `${syncRes.code}: ${syncRes.message}`
-      });
-      showDebriefAlert(`[${syncRes.code}] ${syncRes.message}`, "crit");
-      if (copyBtn) copyBtn.hidden = false;
-    }
-  } catch (err) {
-    await saveArchiveEntry({
-      ...archiveEntry,
-      sync_status: "pending_sync",
-      sync_error: err.message
-    });
-    showDebriefAlert(`Echec synchro (${err.message}). Archive locale conservee.`, "crit");
-    if (copyBtn) copyBtn.hidden = false;
-  } finally {
-    await refreshPendingBanner();
-    state.busy = false;
-    if (saveBtn) saveBtn.disabled = false;
   }
 }
 
@@ -687,7 +852,6 @@ async function handleSyncPending() {
   let syncedCount = 0;
   let failedCount = 0;
 
-  // 1. Recharger la derniere activite pour rattacher les entrees sans activity_id
   let latestActivity = state.activity;
   try {
     const fetched = await fetchDebriefTargetActivity({
@@ -700,10 +864,10 @@ async function handleSyncPending() {
       state.activity = fetched.activity;
       state.recentActivities = fetched.recentActivities || [];
       state.isPendingFitMode = false;
-      renderActivitySummary();
+      renderCurrentView();
     }
   } catch {
-    /* On continue quand meme pour les entrees ayant deja un activity_id */
+    /* On poursuit avec les entrees ayant deja un activity_id */
   }
 
   const pendingArchives = await listPendingArchiveEntries();
@@ -718,7 +882,7 @@ async function handleSyncPending() {
       apiKey: vault.INTERVALS_API_KEY,
       existingActivity: String(targetId) === String(latestActivity?.id) ? latestActivity : {},
       debriefData: entry,
-      includeCustomFields: getIncludeCustomFields(),
+      includeCustomFields: entry.mode === "fast_ras" ? false : getIncludeCustomFields(),
       proxyUrl: getProxyUrl()
     });
     if (res.ok) {
@@ -730,7 +894,6 @@ async function handleSyncPending() {
     }
   }
 
-  // 2. Si une capture brute est en queue, la charger dans l'etape 1 pour analyse
   const queueItems = await listQueueItems();
   if (queueItems.length > 0 && !state.audioBlob && !($("debrief-free-text")?.value || "").trim()) {
     const first = queueItems[0];
@@ -755,12 +918,11 @@ export function openDebriefView(options = {}) {
   const section = $("debrief-section");
   if (!section) return;
   state.open = true;
-  state.step = 1;
   state.targetMode = options.target || "latest";
   state.targetActivityId = options.activityId || null;
 
   section.hidden = false;
-  renderStep2();
+  resetCaptureDraft();
   refreshPendingBanner();
   loadTargetActivity();
   section.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -775,17 +937,6 @@ export function closeDebriefView() {
 }
 
 export function initDebriefModule() {
-  const openBtn = $("btn-open-debrief");
-  const closeBtn = $("btn-debrief-close");
-  const recBtn = $("btn-debrief-rec");
-  const analyzeBtn = $("btn-debrief-analyze");
-  const savePendingBtn = $("btn-debrief-save-pending");
-  const backBtn = $("btn-debrief-back");
-  const saveIntervalsBtn = $("btn-debrief-save");
-  const copyBlockBtn = $("btn-debrief-copy-block");
-  const syncPendingBtn = $("btn-debrief-sync-pending");
-  const exportJsonlBtn = $("btn-debrief-export-jsonl");
-  const activitySelect = $("debrief-activity-select");
   const customFieldsCheck = $("debrief-include-custom-fields");
   const proxyInput = $("debrief-proxy-url");
 
@@ -793,29 +944,46 @@ export function initDebriefModule() {
     customFieldsCheck.checked = getIncludeCustomFields();
     customFieldsCheck.addEventListener("change", () => setIncludeCustomFields(customFieldsCheck.checked));
   }
-
   if (proxyInput) {
     proxyInput.value = getProxyUrl();
     proxyInput.addEventListener("change", () => setProxyUrl(proxyInput.value));
   }
 
-  openBtn?.addEventListener("click", () => {
+  $("btn-open-debrief")?.addEventListener("click", () => {
     if (state.open) closeDebriefView();
     else openDebriefView({ target: "latest" });
   });
 
-  closeBtn?.addEventListener("click", closeDebriefView);
-  recBtn?.addEventListener("click", toggleRecording);
-  analyzeBtn?.addEventListener("click", handleAnalyze);
-  savePendingBtn?.addEventListener("click", handleSavePendingOnly);
-  backBtn?.addEventListener("click", () => {
-    state.step = 1;
-    renderStep2();
-  });
-  saveIntervalsBtn?.addEventListener("click", handleSaveToIntervals);
-  syncPendingBtn?.addEventListener("click", handleSyncPending);
+  $("btn-debrief-close")?.addEventListener("click", closeDebriefView);
+  $("btn-debrief-rec")?.addEventListener("click", toggleRecording);
+  $("btn-debrief-fast-ras")?.addEventListener("click", handleFastRasSave);
+  $("btn-debrief-analyze")?.addEventListener("click", handleVocalAutoCommit);
+  $("btn-debrief-save-pending")?.addEventListener("click", handleSavePendingOnly);
+  $("btn-debrief-sync-pending")?.addEventListener("click", handleSyncPending);
 
-  exportJsonlBtn?.addEventListener("click", async () => {
+  $("btn-debrief-toggle-edit")?.addEventListener("click", () => {
+    state.editOpen = !state.editOpen;
+    renderResultView();
+  });
+
+  $("btn-debrief-new")?.addEventListener("click", resetCaptureDraft);
+
+  $("btn-debrief-save-corrections")?.addEventListener("click", async () => {
+    if (state.busy) return;
+    state.busy = true;
+    const btn = $("btn-debrief-save-corrections");
+    if (btn) btn.disabled = true;
+    try {
+      await commitCurrentDebrief({ isUpdate: true });
+      state.editOpen = false;
+      renderResultView();
+    } finally {
+      state.busy = false;
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("btn-debrief-export-jsonl")?.addEventListener("click", async () => {
     try {
       const count = await downloadArchiveJsonl();
       showDebriefAlert(`Export JSONL termine (${count} entree(s)).`, "ok");
@@ -824,18 +992,18 @@ export function initDebriefModule() {
     }
   });
 
-  copyBlockBtn?.addEventListener("click", async () => {
+  $("btn-debrief-copy-block")?.addEventListener("click", async () => {
     if (!state.lastDescriptionBlock) return;
     try {
       await navigator.clipboard.writeText(state.lastDescriptionBlock);
       showDebriefAlert("Bloc description copie dans le presse-papiers.", "ok");
     } catch {
-      showDebriefAlert("Copie auto impossible : selectionnez le texte manuellement.", "warn");
+      showDebriefAlert("Copie auto impossible.", "warn");
     }
   });
 
-  activitySelect?.addEventListener("change", () => {
-    const val = activitySelect.value;
+  $("debrief-activity-select")?.addEventListener("change", (ev) => {
+    const val = ev.target.value;
     if (!val) {
       state.activity = null;
       state.isPendingFitMode = true;
@@ -843,16 +1011,47 @@ export function initDebriefModule() {
       state.activity = state.recentActivities.find((a) => String(a.id) === val) || null;
       state.isPendingFitMode = !state.activity;
     }
-    renderActivitySummary();
+    renderCurrentView();
   });
 
-  // Delegation 1-tap pour champs fixes, tags et questions adaptatives
+  // Fast-Track RPE / Feel 1-tap
+  $("debrief-fast-panel")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-fast-field]");
+    if (!btn) return;
+    const field = btn.dataset.fastField;
+    const val = Number(btn.dataset.val);
+    state.fixedValues[field] =
+      state.fixedValues[field] !== null && Number(state.fixedValues[field]) === val ? null : val;
+    renderFastTrackRows();
+  });
+
+  // Exception questions 1-tap -> mise a jour silencieuse immediate
+  $("debrief-exceptions-box")?.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-qid]");
+    if (!btn || state.busy) return;
+    const qid = btn.dataset.qid;
+    const opt = btn.dataset.opt;
+    state.adaptiveAnswers[qid] = opt;
+    const qObj = (state.aiResult?.adaptive_questions || []).find((q) => q.id === qid);
+    if (qObj) trySyncQuestionToFixedField(qObj, opt);
+    renderResultView();
+
+    state.busy = true;
+    try {
+      await commitCurrentDebrief({ isUpdate: true });
+    } finally {
+      state.busy = false;
+    }
+  });
+
+  // Tiroir [Corriger] : champs fixes (re-cliquer pour remettre a null) & tags
   $("debrief-fixed-fields")?.addEventListener("click", (ev) => {
     const btn = ev.target.closest("button[data-field]");
     if (!btn) return;
     const field = btn.dataset.field;
     const val = Number(btn.dataset.val);
-    state.fixedValues[field] = Number.isFinite(val) ? val : null;
+    state.fixedValues[field] =
+      state.fixedValues[field] !== null && Number(state.fixedValues[field]) === val ? null : val;
     renderFixedFieldsGrid();
   });
 
@@ -865,18 +1064,6 @@ export function initDebriefModule() {
     renderTagsGrid();
   });
 
-  $("debrief-questions-list")?.addEventListener("click", (ev) => {
-    const btn = ev.target.closest("button[data-qid]");
-    if (!btn) return;
-    const qid = btn.dataset.qid;
-    const opt = btn.dataset.opt;
-    state.adaptiveAnswers[qid] = opt;
-    const qObj = (state.aiResult?.adaptive_questions || []).find((q) => q.id === qid);
-    if (qObj) trySyncQuestionToFixedField(qObj, opt);
-    renderAdaptiveQuestions();
-  });
-
-  // Deep link routing : ?mode=debrief&target=latest | ?mode=debrief&activity_id=<ID>
   const params = new URLSearchParams(window.location.search);
   if (params.get("mode") === "debrief") {
     openDebriefView({

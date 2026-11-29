@@ -128,11 +128,13 @@ export async function saveArchiveEntry(entry) {
   const record = {
     id: entry.id || generateId("arch"),
     version: 1,
+    mode: entry.mode || "vocal_auto",
     recorded_at: entry.recorded_at || now,
     updated_at: now,
     activity_id: entry.activity_id ? String(entry.activity_id) : null,
     activity_name: entry.activity_name || null,
     tier: entry.tier ?? null,
+    summary_short: String(entry.summary_short || ""),
     transcript: String(entry.transcript || ""),
     fixed: entry.fixed || {},
     tags: Array.isArray(entry.tags) ? entry.tags : [],

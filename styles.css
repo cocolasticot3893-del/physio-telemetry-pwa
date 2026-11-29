@@ -1594,3 +1594,120 @@ details[open] > summary::before {
   color: var(--muted);
   cursor: pointer;
 }
+
+/* === DEBRIEF V2 FAST-TRACK === */
+.debrief-fast-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.debrief-fast-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.debrief-fast-label {
+  font-size: 0.82rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.debrief-fast-chip {
+  min-inline-size: 42px;
+  padding: 6px 10px;
+}
+
+.debrief-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.debrief-divider::before,
+.debrief-divider::after {
+  content: "";
+  flex: 1;
+  block-size: 1px;
+  background: var(--border);
+}
+
+.debrief-vocal-hint {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.debrief-commit-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.debrief-commit-banner.is-ok {
+  border-color: var(--ok, #16a34a);
+}
+
+.debrief-commit-banner.is-warn {
+  border-color: var(--warn, #d97706);
+  background: var(--warn-bg);
+}
+
+.debrief-commit-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.debrief-commit-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.debrief-commit-summary {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--muted);
+  font-family: var(--font-mono);
+}
+
+.debrief-question-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.debrief-q-saved {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ok, #16a34a);
+  white-space: nowrap;
+}
+
+.debrief-edit-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+/* === END DEBRIEF V2 FAST-TRACK === */
