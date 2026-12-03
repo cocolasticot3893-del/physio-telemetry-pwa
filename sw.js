@@ -1,5 +1,5 @@
 /* Service Worker PhysioPulse Telemetry - Network-First App Shell (zero cache API externe) */
-const CACHE_NAME = "physiopulse-v20261129-debrief-v2";
+const CACHE_NAME = "physiopulse-v20261203-export-gemini";
 const ASSETS = [
   "./",
   "./index.html",
@@ -14,6 +14,7 @@ const ASSETS = [
   "./debrief-ai.js",
   "./debrief-sync.js",
   "./debrief-ui.js",
+  "./export-day-gemini.js",
   "./app.js",
   "./manifest.webmanifest",
   "./icon-192.png",

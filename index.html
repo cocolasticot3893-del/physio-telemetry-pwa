@@ -162,10 +162,24 @@
           <span>Debrief Post-Sortie</span>
         </button>
 
+        <button type="button" id="btn-export-gemini-toggle" class="btn btn-outline btn-export-gemini" aria-expanded="false" aria-controls="export-gemini-panel">
+          <span aria-hidden="true">&#128229;</span>
+          <span>Export Gemini</span>
+        </button>
+
         <label class="field date-field">
           <span class="field-label">Date (vide = derniere)</span>
           <input type="date" id="input-target-date" name="date" autocomplete="off">
         </label>
+      </div>
+
+      <div id="export-gemini-panel" class="export-gemini-panel" hidden>
+        <div class="export-gemini-actions">
+          <button type="button" id="btn-export-gemini-md" class="btn btn-primary btn-sm">Pack Gemini (.md)</button>
+          <button type="button" id="btn-export-gemini-csv" class="btn btn-secondary btn-sm">Streams 1 Hz (.csv)</button>
+          <button type="button" id="btn-export-gemini-copy" class="btn btn-outline btn-sm">Copier (.md)</button>
+        </div>
+        <p id="export-gemini-status" class="export-gemini-status" role="status" aria-live="polite" hidden></p>
       </div>
 
       <ol id="pipeline-progress" class="pipeline-steps" aria-label="Progression" hidden>
@@ -439,6 +453,7 @@
 
   <script type="module" src="./app.js"></script>
   <script type="module" src="./debrief-ui.js"></script>
+  <script type="module" src="./export-day-gemini.js"></script>
   <script defer src="./gemini-help-widget.js"></script>
   <script>
     (function () {
