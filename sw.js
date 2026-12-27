@@ -1,5 +1,5 @@
 /* Service Worker PhysioPulse Telemetry - Network-First App Shell (zero cache API externe) */
-const CACHE_NAME = "physiopulse-v20261203-export-gemini";
+const CACHE_NAME = "physiopulse-v20261227-pack-complet";
 const ASSETS = [
   "./",
   "./index.html",
@@ -15,6 +15,7 @@ const ASSETS = [
   "./debrief-sync.js",
   "./debrief-ui.js",
   "./export-day-gemini.js",
+  "./day-pack.js",
   "./app.js",
   "./manifest.webmanifest",
   "./icon-192.png",
@@ -47,7 +48,8 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key !== CACHE_NAME)
+            // Le cache est commun a toutes les applis de cette origine : ne purger que les notres
+            .filter((key) => key.startsWith("physiopulse-") && key !== CACHE_NAME)
             .map((key) => caches.delete(key))
         )
       )

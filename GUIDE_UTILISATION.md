@@ -29,6 +29,7 @@
   - **Exporter JSON / Importer JSON** pour sauvegarder ou transférer votre configuration.
   - **Sélection `LLM_MODEL`** : priorise `gemini-4-hydrogen` avec bouton d'actualisation `↻` des modèles disponibles.
   - **Analyse auto au démarrage** : cochez `Lancer l'analyse 1-Click automatiquement à l'ouverture`.
+- **Exporter la journee** : `Pack complet` reunit dans un seul fichier seances, flux 30 s, wellness, 7 jours precedents, calculs 1 Hz, debriefs et donnees GlycoLab presentes sur le meme appareil. A telecharger, partager (Android) ou copier dans Claude ou Gemini. Ni cle, ni identifiant, ni position GPS.
 - **Import CSV 1 Hz local (hors-ligne)** : dans le coffre-fort, sélectionnez un fichier `.csv` et cliquez sur **Analyser CSV** pour travailler sans connexion.
 - **Thème** : bascule clair/sombre persistante via l'icône soleil/lune dans la barre supérieure.
 

@@ -164,7 +164,7 @@
 
         <button type="button" id="btn-export-gemini-toggle" class="btn btn-outline btn-export-gemini" aria-expanded="false" aria-controls="export-gemini-panel">
           <span aria-hidden="true">&#128229;</span>
-          <span>Export Gemini</span>
+          <span>Exporter la journee</span>
         </button>
 
         <label class="field date-field">
@@ -174,8 +174,15 @@
       </div>
 
       <div id="export-gemini-panel" class="export-gemini-panel" hidden>
+        <p class="export-gemini-status"><strong>Pack complet :</strong> seances, flux, wellness, calculs, debriefs, glycemie et notes GlycoLab dans un seul fichier, pour Claude ou Gemini.</p>
         <div class="export-gemini-actions">
-          <button type="button" id="btn-export-gemini-md" class="btn btn-primary btn-sm">Pack Gemini (.md)</button>
+          <button type="button" id="btn-pack-md" class="btn btn-primary btn-sm">Pack complet (.md)</button>
+          <button type="button" id="btn-pack-share" class="btn btn-secondary btn-sm" hidden>Partager le pack</button>
+          <button type="button" id="btn-pack-copy" class="btn btn-outline btn-sm">Copier le pack</button>
+        </div>
+        <p class="export-gemini-status">Seances seules :</p>
+        <div class="export-gemini-actions">
+          <button type="button" id="btn-export-gemini-md" class="btn btn-outline btn-sm">Seances (.md)</button>
           <button type="button" id="btn-export-gemini-csv" class="btn btn-secondary btn-sm">Streams 1 Hz (.csv)</button>
           <button type="button" id="btn-export-gemini-copy" class="btn btn-outline btn-sm">Copier (.md)</button>
         </div>
@@ -454,6 +461,7 @@
   <script type="module" src="./app.js"></script>
   <script type="module" src="./debrief-ui.js"></script>
   <script type="module" src="./export-day-gemini.js"></script>
+  <script type="module" src="./day-pack.js"></script>
   <script defer src="./gemini-help-widget.js"></script>
   <script>
     (function () {

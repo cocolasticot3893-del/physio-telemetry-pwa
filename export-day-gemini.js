@@ -211,7 +211,7 @@ export function normalizeStreamsPayload(raw) {
     for (const item of list) {
       const key = String(item?.type || item?.name || "").trim();
       const data = item?.data;
-      if (!key || !Array.isArray(data) || data.length === 0) continue;
+      if (!key || key === "latlng" || !Array.isArray(data) || data.length === 0) continue;
       if (typeof data.find((v) => v !== null && v !== undefined) === "object") continue;
       streams[key] = data;
     }
@@ -220,7 +220,7 @@ export function normalizeStreamsPayload(raw) {
 
   if (typeof raw === "object") {
     for (const [key, data] of Object.entries(raw)) {
-      if (!Array.isArray(data) || data.length === 0) continue;
+      if (key === "latlng" || !Array.isArray(data) || data.length === 0) continue;
       if (typeof data.find((v) => v !== null && v !== undefined) === "object") continue;
       streams[key] = data;
     }
@@ -515,6 +515,7 @@ export async function fetchDayExportBundle({
   targetDate = "",
   proxyUrl = "",
   includeStreams = true,
+  allowEmpty = false,
   fetchImpl = globalThis.fetch
 }) {
   const baseUrl = resolveIntervalsBaseUrl(proxyUrl);
@@ -533,7 +534,7 @@ export async function fetchDayExportBundle({
   const rawList = await fetchIntervalsJson({ url: listUrl, apiKey, fetchImpl });
   const { resolvedDate, dayActivities } = resolveDayActivities(rawList || [], cleanDate);
 
-  if (!resolvedDate || dayActivities.length === 0) {
+  if (!resolvedDate || (dayActivities.length === 0 && !allowEmpty)) {
     throw new Error(
       cleanDate
         ? `Aucune activite trouvee sur Intervals.icu pour le ${cleanDate}.`
