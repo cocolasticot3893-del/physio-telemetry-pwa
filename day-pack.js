@@ -194,7 +194,8 @@ export async function collectPack({ date = "", athleteId, apiKey, proxyUrl = "",
 /* ------------------------------ Redaction ------------------------------ */
 
 function referenceTable(c) {
-  const rows = [];
+  const now = new Date(), rows = [];
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   for (let i = -REFERENCE_DAYS; i <= 1; i++) {
     const d = shiftDate(c.day, i);
     const w = c.wellnessRange.find((x) => (x.id || x.date) === d) || {};
@@ -202,6 +203,8 @@ function referenceTable(c) {
     const sum = (f) => acts.reduce((t, a) => t + (Number(f(a)) || 0), 0);
     const g = c.glyco && c.glycoApi ? c.glycoApi.dayStats(c.glyco, d) : null;
     const pair = (a, b) => (a == null && b == null ? "" : `${a ?? "—"} / ${b ?? "—"}`);
+    // Intervals projette CTL et ATL sur les jours a venir : ce ne sont pas des mesures
+    if (d > today) continue;
     const row = [
       acts.length ? `${acts.length} (${round(sum((a) => a.moving_time) / 3600, 1)} h)` : "",
       round(sum((a) => a.icu_joules || a.joules) / 1000) === "0" ? "" : round(sum((a) => a.icu_joules || a.joules) / 1000),
@@ -284,7 +287,7 @@ export function buildPackMarkdown(c) {
   const rest = dumpScalars(c.wellness, new Set([...Object.keys(shown.native), ...Object.keys(shown.custom)]));
   add(`- Jour J : ${rest.join(" | ") || "rien de plus que la section F"}`);
   const next = c.wellnessRange.find((x) => (x.id || x.date) === shiftDate(c.day, 1));
-  add(`- Lendemain : ${dumpScalars(next).join(" | ") || "pas encore de donnee"}`);
+  add(`- Lendemain : ${dumpScalars(new Date(`${shiftDate(c.day, 1)}T00:00:00`) <= new Date() ? next : null).join(" | ") || "pas encore de donnee"}`);
   const plan = c.events.filter((e) => e.category === "WORKOUT");
   add(`- Prevu dans les 2 jours : ${plan.map((e) => `${String(e.start_date_local).slice(0, 10)} ${cell(e.name)}${e.moving_time ? ` (${round(e.moving_time / 60)} min)` : ""}`).join(" ; ") || "rien d'enregistre"}`, "");
 
